@@ -71,6 +71,8 @@ private:
   bool ptt_on_ = false;
   bool interlock_refusal_ = false;
   bool frequency_refused_ = false;   // the radio refused the last receive frequency requested
+  // RTS or DTR. On Unix the inhibit thread is the only writer of that pin.
+  bool direct_ptt_ = false;
   bool do_pwr_ = false;
   bool do_swr_ = false;
 
