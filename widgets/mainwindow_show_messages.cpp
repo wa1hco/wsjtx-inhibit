@@ -1,6 +1,8 @@
 #include "mainwindow.h"
 #include "MessageBox.hpp"
 #include "TxOutputFaultPolicy.hpp"
+#include "Logger.hpp"
+#include "qt_helpers.hpp"
 #include <QProcess>
 #include <QStringList>
 #include <QSplashScreen>
@@ -20,6 +22,13 @@ void MainWindow::showSoundOutError(TxEvidence::TxOutputError const& error)
     active = {m_txEvidenceSession, m_txEvidenceGeneration};
   bool const jtty = m_jttyTxLifecycle.active () || !m_jttyTransmitQueue.empty ();
   auto const action = TxOutputFaultPolicy::decide (error, active, jtty);
+  auto const action_name = action == TxOutputFaultPolicy::Action::Ignore ? "Ignore"
+    : action == TxOutputFaultPolicy::Action::Stop ? "Stop" : "Report";
+  LOG_INFO (QString ("TXDIAG showSoundOutError action=%1 jtty=%2 message=%3 fault_ctx_valid=%4 active_ctx_valid=%5 ctx_match=%6 backend_error=%7")
+            .arg (QString::fromLatin1 (action_name)).arg (jtty).arg (error.message)
+            .arg (error.context.isValid ()).arg (active.isValid ())
+            .arg (error.context.isValid () && active.isValid () && error.context == active)
+            .arg (static_cast<int> (error.error)));
   if (action == TxOutputFaultPolicy::Action::Ignore) return;
 
   auto const& errorMsg = error.message;

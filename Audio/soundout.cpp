@@ -8,12 +8,41 @@
 #include <QDebug>
 
 #include "Logger.hpp"
+#include "qt_helpers.hpp"
 #include "Audio/AudioDevice.hpp"
 
 #include "moc_soundout.cpp"
 
 namespace
 {
+  char const * txdiagAudioStateName (QAudio::State state) noexcept
+  {
+    switch (state)
+      {
+      case QAudio::ActiveState: return "Active";
+      case QAudio::IdleState: return "Idle";
+      case QAudio::SuspendedState: return "Suspended";
+      case QAudio::StoppedState: return "Stopped";
+#if QT_VERSION >= QT_VERSION_CHECK (5, 10, 0)
+      case QAudio::InterruptedState: return "Interrupted";
+#endif
+      }
+    return "Unknown";
+  }
+
+  char const * txdiagAudioErrorName (QAudio::Error error) noexcept
+  {
+    switch (error)
+      {
+      case QAudio::NoError: return "NoError";
+      case QAudio::OpenError: return "OpenError";
+      case QAudio::IOError: return "IOError";
+      case QAudio::UnderrunError: return "UnderrunError";
+      case QAudio::FatalError: return "FatalError";
+      }
+    return "Unknown";
+  }
+
   TxEvidence::TxBackendState txBackendState (QAudio::State state) noexcept
   {
     switch (state)
@@ -91,6 +120,20 @@ void SoundOutput::restart (QIODevice * source, TxEvidence::TxPlaybackContext con
                            qint64 period_offset_ms)
 {
   Q_UNUSED (period_offset_ms);
+  bool const format_supported = !m_device.isNull () && m_device.isFormatSupported (
+    [] (QAudioDeviceInfo const& device, unsigned channels) {
+      QAudioFormat format (device.preferredFormat ());
+      format.setChannelCount (channels ? channels : 1);
+      format.setCodec ("audio/pcm");
+      format.setSampleRate (48000);
+      format.setSampleType (QAudioFormat::SignedInt);
+      format.setSampleSize (16);
+      format.setByteOrder (QAudioFormat::Endian (QSysInfo::ByteOrder));
+      return format;
+    } (m_device, m_channels));
+  LOG_INFO (QString ("TXDIAG SoundOutput::restart device=%1 null=%2 format_supported=%3 channels=%4 source=%5")
+            .arg (m_device.deviceName ()).arg (m_device.isNull ())
+            .arg (format_supported).arg (m_channels).arg (source != nullptr));
   if (m_stream)
     {
       disconnect (m_stream.data (), nullptr, this, nullptr);
@@ -144,6 +187,8 @@ void SoundOutput::restart (QIODevice * source, TxEvidence::TxPlaybackContext con
     }
   if (!failure.isEmpty ())
     {
+      LOG_INFO (QString ("TXDIAG SoundOutput::restart failed device=%1 null=%2 failure=%3")
+                .arg (m_device.deviceName ()).arg (m_device.isNull ()).arg (failure));
       publishUnavailableTxPlayoutSnapshot (true, failure);
       Q_EMIT error ({context, TxEvidence::TxBackendError::Open, failure});
       return;
@@ -159,6 +204,11 @@ void SoundOutput::restart (QIODevice * source, TxEvidence::TxPlaybackContext con
     }
   m_stream->setCategory ("production");
   m_stream->start (source);
+  LOG_INFO (QString ("TXDIAG SoundOutput::restart after_start device=%1 state=%2 error=%3 bufferSize=%4 periodSize=%5")
+            .arg (m_device.deviceName ())
+            .arg (QString::fromLatin1 (txdiagAudioStateName (m_stream->state ())))
+            .arg (QString::fromLatin1 (txdiagAudioErrorName (m_stream->error ())))
+            .arg (m_stream->bufferSize ()).arg (m_stream->periodSize ()));
   publishRawTxPlayoutSnapshot (true);
 //  LOG_DEBUG ("Selected buffer size (bytes): " << m_stream->bufferSize () << " period size: " << m_stream->periodSize ());
 }
@@ -304,7 +354,19 @@ void SoundOutput::handleStateChanged (QAudio::State newState,
                                       TxEvidence::TxPlaybackContext context,
                                       qint64 backendStartSequence)
 {
-  if (!m_stream || context != m_context || backendStartSequence != m_backendStartSequence) return;
+  if (!m_stream || context != m_context || backendStartSequence != m_backendStartSequence)
+    {
+      LOG_INFO (QString ("TXDIAG SoundOutput::stateChanged ignored newState=%1 have_stream=%2 ctx_match=%3 seq_match=%4")
+                .arg (QString::fromLatin1 (txdiagAudioStateName (newState)))
+                .arg (m_stream != nullptr)
+                .arg (context == m_context)
+                .arg (backendStartSequence == m_backendStartSequence));
+      return;
+    }
+  LOG_INFO (QString ("TXDIAG SoundOutput::stateChanged state=%1 error=%2 device=%3")
+            .arg (QString::fromLatin1 (txdiagAudioStateName (newState)))
+            .arg (QString::fromLatin1 (txdiagAudioErrorName (m_stream->error ())))
+            .arg (m_device.deviceName ()));
   switch (newState)
     {
     case QAudio::IdleState:

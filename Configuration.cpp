@@ -209,6 +209,7 @@
 #include <vector>
 #include <utility>
 #include <iostream>
+#include <sstream>
 
 #include "pimpl_impl.hpp"
 #include "Logger.hpp"
@@ -7374,8 +7375,51 @@ auto Configuration::impl::configured_mode () const -> MODE
     }
 }
 
+namespace
+{
+  char const * txdiagRadioModeStateName (RadioModePolicy::State state)
+  {
+    switch (state)
+      {
+      case RadioModePolicy::State::Managed: return "Managed";
+      case RadioModePolicy::State::Preparing: return "Preparing";
+      case RadioModePolicy::State::Yielded: return "Yielded";
+      }
+    return "Unknown";
+  }
+
+  char const * txdiagModeStatusKindName (Transceiver::ModeStatusKind kind)
+  {
+    switch (kind)
+      {
+      case Transceiver::ModeStatusKind::Preparing: return "Preparing";
+      case Transceiver::ModeStatusKind::Observed: return "Observed";
+      case Transceiver::ModeStatusKind::Applied: return "Applied";
+      case Transceiver::ModeStatusKind::Unavailable: return "Unavailable";
+      }
+    return "Unknown";
+  }
+
+  QString txdiagModeName (Transceiver::MODE mode)
+  {
+    std::ostringstream os;
+    os << mode;
+    return QString::fromStdString (os.str ());
+  }
+}
+
 void Configuration::impl::notify_mode_control (RadioModePolicy::State previous)
 {
+  if (previous != radio_mode_policy_.state ())
+    {
+      LOG_INFO (QString ("TXDIAG radio_mode_policy transition previous=%1 new=%2 yielded=%3 ready=%4 configured=%5 prepared=%6 prep_failed=%7")
+                .arg (QString::fromLatin1 (txdiagRadioModeStateName (previous)))
+                .arg (QString::fromLatin1 (txdiagRadioModeStateName (radio_mode_policy_.state ())))
+                .arg (radio_mode_policy_.yielded ()).arg (radio_mode_policy_.ready ())
+                .arg (txdiagModeName (configured_mode ()))
+                .arg (radio_mode_policy_.has_prepared ())
+                .arg (radio_mode_policy_.preparation_failed ()));
+    }
   if (radio_mode_policy_.yielded () && previous != RadioModePolicy::State::Yielded)
     {
       auto const cancelled = frequency_adapter_.cancel_pending ();
@@ -7413,15 +7457,44 @@ bool Configuration::impl::prepare_radio_mode ()
   auto const desired = configured_mode ();
   radio_mode_policy_.configure (desired);
   notify_mode_control (previous);
-  if (desired == Transceiver::UNK || rig_is_dummy_) return true;
-  if (radio_mode_policy_.state () == RadioModePolicy::State::Preparing) return true;
-  if (radio_mode_policy_.ready () && radio_mode_policy_.has_prepared ()
-      && cached_rig_state_.mode () == desired) return true;
-  if (!frequency_change_allowed (RigFrequencyChangePolicy::ChangeKind::NominalQsy)
-      || !have_rig () || !cached_rig_state_.frequency ()) return false;
-  cached_rig_state_.online (true);
-  send_transceiver (desired);
-  return true;
+  bool result = true;
+  char const * reason = "already_ready_or_preparing";
+  if (desired == Transceiver::UNK || rig_is_dummy_)
+    {
+      reason = rig_is_dummy_ ? "dummy_or_none" : "mode_none";
+      result = true;
+    }
+  else if (radio_mode_policy_.state () == RadioModePolicy::State::Preparing)
+    {
+      reason = "already_preparing";
+      result = true;
+    }
+  else if (radio_mode_policy_.ready () && radio_mode_policy_.has_prepared ()
+      && cached_rig_state_.mode () == desired)
+    {
+      reason = "already_confirmed";
+      result = true;
+    }
+  else if (!frequency_change_allowed (RigFrequencyChangePolicy::ChangeKind::NominalQsy)
+      || !have_rig () || !cached_rig_state_.frequency ())
+    {
+      reason = "cannot_send_mode";
+      result = false;
+    }
+  else
+    {
+      reason = "sending_mode";
+      cached_rig_state_.online (true);
+      send_transceiver (desired);
+      result = true;
+    }
+  LOG_INFO (QString ("TXDIAG prepare_radio_mode result=%1 reason=%2 desired=%3 previous=%4 state=%5 ready=%6 yielded=%7 rig_mode=%8 have_rig=%9")
+            .arg (result).arg (QString::fromLatin1 (reason)).arg (txdiagModeName (desired))
+            .arg (QString::fromLatin1 (txdiagRadioModeStateName (previous)))
+            .arg (QString::fromLatin1 (txdiagRadioModeStateName (radio_mode_policy_.state ())))
+            .arg (radio_mode_policy_.ready ()).arg (radio_mode_policy_.yielded ())
+            .arg (txdiagModeName (cached_rig_state_.mode ())).arg (have_rig ()));
+  return result;
 }
 
 void Configuration::impl::handle_mode_status (Transceiver::ModeStatus const& status,
@@ -7430,6 +7503,15 @@ void Configuration::impl::handle_mode_status (Transceiver::ModeStatus const& sta
   auto const previous = radio_mode_policy_.state ();
   radio_mode_policy_.configure (configured_mode ());
   radio_mode_policy_.observe (status, sequence);
+  LOG_INFO (QString ("TXDIAG handle_mode_status kind=%1 rig_mode=%2 configured=%3 sequence=%4 previous=%5 new=%6 ready=%7 yielded=%8")
+            .arg (QString::fromLatin1 (txdiagModeStatusKindName (status.kind)))
+            .arg (txdiagModeName (status.mode))
+            .arg (txdiagModeName (configured_mode ()))
+            .arg (sequence)
+            .arg (QString::fromLatin1 (txdiagRadioModeStateName (previous)))
+            .arg (QString::fromLatin1 (txdiagRadioModeStateName (radio_mode_policy_.state ())))
+            .arg (radio_mode_policy_.ready ())
+            .arg (radio_mode_policy_.yielded ()));
   if (radio_mode_policy_.ready () && status.mode == configured_mode ()
       && (status.kind == Transceiver::ModeStatusKind::Observed
           || status.kind == Transceiver::ModeStatusKind::Applied))

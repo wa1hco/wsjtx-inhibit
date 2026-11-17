@@ -14,6 +14,8 @@
 #include <QSettings>
 #include <QtMath>
 #include "MessageBox.hpp"
+#include "Logger.hpp"
+#include "qt_helpers.hpp"
 #include "WaitFeaturePolicy.hpp"
 #include "commons.h"
 #include "echograph.h"
@@ -517,12 +519,19 @@ void MainWindow::on_tuneButton_clicked (bool checked)
 
 void MainWindow::setTuneEnabled (bool checked, TxControlOrigin origin)
 {
+  LOG_INFO (QString ("TXDIAG setTuneEnabled enter checked=%1 origin=%2 ready=%3 yielded=%4 tune=%5 blocked=%6")
+            .arg (checked).arg (static_cast<int> (origin))
+            .arg (m_config.radio_mode_ready ()).arg (m_config.radio_mode_yielded ())
+            .arg (m_tune).arg (blocked));
   if (checked) endQsoRepeat (QsoRepeatEnd::Superseded);
   cancelRigTune ();
   bool const recovering_mode = checked && !m_config.radio_mode_ready ();
   if (checked && ((origin == TxControlOrigin::Automatic && m_config.radio_mode_yielded ())
                   || !m_config.prepare_radio_mode ()))
     {
+      LOG_INFO (QString ("TXDIAG setTuneEnabled early_return=prepare_radio_mode_failed_or_yielded recovering=%1 ready=%2 yielded=%3")
+                .arg (recovering_mode).arg (m_config.radio_mode_ready ())
+                .arg (m_config.radio_mode_yielded ()));
       ui->tuneButton->setChecked (false);
       updateRadioModeStatus ();
       return;
@@ -535,13 +544,18 @@ void MainWindow::setTuneEnabled (bool checked, TxControlOrigin origin)
     QDateTime now = QDateTime::currentDateTimeUtc();
     int s = now.time().toString("ss").toInt();
     if ((s >= 0 && s < 15) || (s >= 30 && s < 45)) {
+      LOG_INFO (QString ("TXDIAG setTuneEnabled early_return=superfox_rx_window s=%1").arg (s));
       ui->tuneButton->setChecked (false);
       m_config.transceiver_tune (false);  // reset rig tuning
       return;
     }
   }
   m_config.transceiver_tune (false);  // reset rig tuning
-  if (blocked) return;
+  if (blocked)
+    {
+      LOG_INFO (QStringLiteral ("TXDIAG setTuneEnabled early_return=blocked"));
+      return;
+    }
   if (checked && (m_mode=="WSPR" || m_mode=="FST4W")
       && m_beaconTxController.tuneKind () == BeaconTx::TuneKind::None)
     {
@@ -558,7 +572,11 @@ void MainWindow::setTuneEnabled (bool checked, TxControlOrigin origin)
       ui->tuneButton->setText("Tune");
   }
   static bool lastChecked = false;
-  if (lastChecked == checked) return;
+  if (lastChecked == checked)
+    {
+      LOG_INFO (QString ("TXDIAG setTuneEnabled early_return=unchanged checked=%1").arg (checked));
+      return;
+    }
   lastChecked = checked;
   if (checked && m_tune==false) { // we're starting tuning so remember Tx and change pwr to Tune value
     if (m_config.pwrBandTuneMemory ()) {
@@ -581,6 +599,8 @@ void MainWindow::setTuneEnabled (bool checked, TxControlOrigin origin)
     setXIT (ui->TxFreqSpinBox->value ());
     m_tune=true;
   }
+  LOG_INFO (QString ("TXDIAG setTuneEnabled start_or_stop checked=%1 recovering_mode=%2 tci=%3 m_tune=%4")
+            .arg (checked).arg (recovering_mode).arg (m_tci_audio).arg (m_tune));
   if (m_tci_audio) Q_EMIT m_config.transceiver_tune(checked);
   else Q_EMIT tune (checked);
 }
