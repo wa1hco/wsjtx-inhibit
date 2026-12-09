@@ -176,6 +176,13 @@ if [ "${INHIBIT_INSTALL_SMOKE:-0}" = "1" ]; then
     echo "Installed wsjtx_app_version -v printed '${installed_version}'" >&2
     exit 1
   fi
+  # Qt writes a QStandardPaths note to stdout when this is unset, and that
+  # note would no longer match the version line.
+  if [ -z "${XDG_RUNTIME_DIR:-}" ]; then
+    XDG_RUNTIME_DIR="$(mktemp -d)"
+    chmod 700 "$XDG_RUNTIME_DIR"
+    export XDG_RUNTIME_DIR
+  fi
   gui_version="$(xvfb-run -a env -u LD_LIBRARY_PATH -u LD_PRELOAD -u QT_PLUGIN_PATH \
     -u QT_QPA_PLATFORM_PLUGIN_PATH wsjtx --version | tr -d '\r')"
   if [ "$gui_version" != "$expected_version" ]; then
