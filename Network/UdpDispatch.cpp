@@ -2,6 +2,7 @@
 
 #include <QNetworkInterface>
 #include <QUdpSocket>
+#include <QVariant>
 #include <QtEndian>
 #include <QtGlobal>
 
@@ -65,7 +66,7 @@ bool UdpDispatchWorker::do_bind (QString address)
   QHostAddress const addr {address};
   if (sock_->state () != QAbstractSocket::UnconnectedState) sock_->close ();
   if (!sock_->bind (addr)) return false;
-  sock_->setSocketOption (QAbstractSocket::MulticastTtlOption, ttl_);
+  sock_->setSocketOption (QAbstractSocket::MulticastTtlOption, QVariant {ttl_});
   return true;
 }
 
@@ -77,7 +78,7 @@ void UdpDispatchWorker::do_close ()
 void UdpDispatchWorker::do_set_ttl (int ttl)
 {
   ttl_ = ttl;
-  if (sock_) sock_->setSocketOption (QAbstractSocket::MulticastTtlOption, ttl_);
+  if (sock_) sock_->setSocketOption (QAbstractSocket::MulticastTtlOption, QVariant {ttl_});
 }
 
 void UdpDispatchWorker::do_write (QByteArray message, QString address, quint16 port, QString interface_name)
