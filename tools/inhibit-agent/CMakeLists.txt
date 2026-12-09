@@ -16,7 +16,7 @@ target_include_directories (inhibit-agent PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}
   ${CMAKE_SOURCE_DIR}
   )
-target_link_libraries (inhibit-agent Qt5::Core Qt5::Network Qt5::SerialPort)
+target_link_libraries (inhibit-agent ${WSJT_QT_PACKAGE}::Core ${WSJT_QT_PACKAGE}::Network ${WSJT_QT_PACKAGE}::SerialPort)
 wsjt_enable_qt_automoc (inhibit-agent)
 if (WIN32)
   set_target_properties (inhibit-agent PROPERTIES WIN32_EXECUTABLE OFF)
@@ -33,7 +33,8 @@ target_include_directories (inhibit-agent-gui PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}
   ${CMAKE_SOURCE_DIR}
   )
-target_link_libraries (inhibit-agent-gui Qt5::Widgets Qt5::Network Qt5::SerialPort)
+target_link_libraries (inhibit-agent-gui ${WSJT_QT_PACKAGE}::Widgets ${WSJT_QT_PACKAGE}::Network ${WSJT_QT_PACKAGE}::SerialPort)
+wsjt_qt_link_gui_entrypoint (inhibit-agent-gui)
 wsjt_enable_qt_automoc (inhibit-agent-gui)
 if (WIN32)
   set_target_properties (inhibit-agent-gui PROPERTIES WIN32_EXECUTABLE ON)

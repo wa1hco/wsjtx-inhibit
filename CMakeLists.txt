@@ -1409,7 +1409,7 @@ endif ()
 # TX Inhibit KEY agents. Type 18 goes to the Heartbeat source port with that Id.
 add_executable (inhibit-test tools/inhibit-test/main.cpp Network/NetworkMessage.cpp)
 target_include_directories (inhibit-test PRIVATE ${CMAKE_SOURCE_DIR})
-target_link_libraries (inhibit-test Qt5::Core Qt5::Network)
+target_link_libraries (inhibit-test ${WSJT_QT_PACKAGE}::Core ${WSJT_QT_PACKAGE}::Network)
 if (WIN32)
   set_target_properties (inhibit-test PROPERTIES WIN32_EXECUTABLE OFF)
 endif ()

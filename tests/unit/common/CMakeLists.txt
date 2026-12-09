@@ -322,13 +322,13 @@ wsjt_add_qt_test (test_radio_mode_policy test_radio_mode_policy)
 add_executable (test_tx_inhibit_thread_priority
   test_tx_inhibit_thread_priority.cpp
 )
-target_link_libraries (test_tx_inhibit_thread_priority Qt5::Test)
+target_link_libraries (test_tx_inhibit_thread_priority ${WSJT_QT_PACKAGE}::Test)
 add_test (NAME test_tx_inhibit_thread_priority COMMAND test_tx_inhibit_thread_priority)
 
 add_executable (test_pin_combiner
   test_pin_combiner.cpp
 )
-target_link_libraries (test_pin_combiner Qt5::Test)
+target_link_libraries (test_pin_combiner ${WSJT_QT_PACKAGE}::Test)
 if (UNIX AND NOT APPLE)
   target_link_libraries (test_pin_combiner util)
 endif ()
@@ -339,7 +339,7 @@ add_executable (test_keying_monitor
 )
 target_include_directories (test_keying_monitor PRIVATE
   ${CMAKE_SOURCE_DIR}/tools/inhibit-agent)
-target_link_libraries (test_keying_monitor Qt5::Core)
+target_link_libraries (test_keying_monitor ${WSJT_QT_PACKAGE}::Core)
 add_test (NAME test_keying_monitor COMMAND test_keying_monitor)
 
 add_executable (test_hamlib_mode
