@@ -81,9 +81,14 @@ else
   launch_c=""
 fi
 
+# v3.3.0-beta13 defaults to Qt 6.12, which Ubuntu 24.04 does not ship.
+# This package links the distro Qt 5.15 so apt can install it. The Windows
+# installer follows upstream and builds Qt 6. Inhibit targets use
+# ${WSJT_QT_PACKAGE}, so either major links them.
 # shellcheck disable=SC2086
 cmake -S "$source_dir" -B "$build_dir" \
   -DCMAKE_BUILD_TYPE=Release \
+  -DWSJTX_QT_MAJOR=5 \
   -DBoost_USE_STATIC_LIBS=ON \
   -DBOOST_ROOT="${boost_prefix}" \
   -DBOOST_INCLUDEDIR="${boost_prefix}/include" \
