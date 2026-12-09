@@ -3,7 +3,7 @@
 # Push to main runs "Windows installer for inhibit main" first. When that
 # succeeds, this workflow builds the Ubuntu 24.04 .deb, runs the inhibit
 # tests, and attaches both assets to the release for the version in
-# release-state.txt (for example v3.3.0-beta11-inhibit).
+# release-state.txt (for example v3.3.0-beta13-inhibit).
 #
 # workflow_dispatch builds Windows and Linux itself, then publishes.
 # A pull request into main builds and tests Linux only. It does not publish.
@@ -76,6 +76,9 @@ jobs:
       - name: Install Ubuntu 24.04 build packages
         run: |
           sudo apt-get update
+          # Ubuntu 24.04 ships Qt 5.15. beta13 defaults to Qt 6.12, which this
+          # package does not use. build-inhibit-linux-package.sh sets
+          # WSJTX_QT_MAJOR=5 so these packages match the link.
           sudo apt-get install -y --no-install-recommends \
             ca-certificates curl git \
             build-essential cmake ccache patch \
