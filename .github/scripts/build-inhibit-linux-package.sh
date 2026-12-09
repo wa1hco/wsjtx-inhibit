@@ -81,9 +81,14 @@ else
   launch_c=""
 fi
 
+# v3.3.0-beta13 defaults to Qt 6.12, which Ubuntu 24.04 does not ship.
+# This package links the distro Qt 5.15 so apt can install it. The Windows
+# installer follows upstream and builds Qt 6. Inhibit targets use
+# ${WSJT_QT_PACKAGE}, so either major links them.
 # shellcheck disable=SC2086
 cmake -S "$source_dir" -B "$build_dir" \
   -DCMAKE_BUILD_TYPE=Release \
+  -DWSJTX_QT_MAJOR=5 \
   -DBoost_USE_STATIC_LIBS=ON \
   -DBOOST_ROOT="${boost_prefix}" \
   -DBOOST_INCLUDEDIR="${boost_prefix}/include" \
@@ -170,6 +175,13 @@ if [ "${INHIBIT_INSTALL_SMOKE:-0}" = "1" ]; then
   if [ "$installed_version" != "$expected_version" ]; then
     echo "Installed wsjtx_app_version -v printed '${installed_version}'" >&2
     exit 1
+  fi
+  # Qt writes a QStandardPaths note to stdout when this is unset, and that
+  # note would no longer match the version line.
+  if [ -z "${XDG_RUNTIME_DIR:-}" ]; then
+    XDG_RUNTIME_DIR="$(mktemp -d)"
+    chmod 700 "$XDG_RUNTIME_DIR"
+    export XDG_RUNTIME_DIR
   fi
   gui_version="$(xvfb-run -a env -u LD_LIBRARY_PATH -u LD_PRELOAD -u QT_PLUGIN_PATH \
     -u QT_QPA_PLATFORM_PLUGIN_PATH wsjtx --version | tr -d '\r')"
