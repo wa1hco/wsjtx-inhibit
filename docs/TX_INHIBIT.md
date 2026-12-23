@@ -1,6 +1,6 @@
 # TX Inhibit and KEY agent
 
-**This build is 3.3.0-beta13-inhibit**, rebased onto official WSJT-X v3.3.0-beta13.
+**This build is 3.3.0-beta14-inhibit**, rebased onto official WSJT-X v3.3.0-beta14.
 This tree is that tag plus the sole-writer pin path (UDP dispatch thread clears RTS/DTR). Upstream already
 ships type 17 InhibitStatus and type 18 per-controller leases. On this branch:
 
