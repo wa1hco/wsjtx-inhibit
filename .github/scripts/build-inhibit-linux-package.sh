@@ -81,7 +81,7 @@ else
   launch_c=""
 fi
 
-# v3.3.0-beta13 defaults to Qt 6.12, which Ubuntu 24.04 does not ship.
+# v3.3.0-beta14 defaults to Qt 6.12, which Ubuntu 24.04 does not ship.
 # This package links the distro Qt 5.15 so apt can install it. The Windows
 # installer follows upstream and builds Qt 6. Inhibit targets use
 # ${WSJT_QT_PACKAGE}, so either major links them.
