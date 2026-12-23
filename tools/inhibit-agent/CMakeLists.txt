@@ -33,7 +33,7 @@ target_include_directories (inhibit-agent-gui PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}
   ${CMAKE_SOURCE_DIR}
   )
-target_link_libraries (inhibit-agent-gui ${WSJT_QT_PACKAGE}::Widgets ${WSJT_QT_PACKAGE}::Network ${WSJT_QT_PACKAGE}::SerialPort)
+target_link_libraries (inhibit-agent-gui PRIVATE ${WSJT_QT_PACKAGE}::Widgets ${WSJT_QT_PACKAGE}::Network ${WSJT_QT_PACKAGE}::SerialPort)
 wsjt_qt_link_gui_entrypoint (inhibit-agent-gui)
 wsjt_enable_qt_automoc (inhibit-agent-gui)
 if (WIN32)
