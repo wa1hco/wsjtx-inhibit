@@ -24,7 +24,7 @@ void MainWindow::showSoundOutError(TxEvidence::TxOutputError const& error)
   auto const action = TxOutputFaultPolicy::decide (error, active, jtty);
   auto const action_name = action == TxOutputFaultPolicy::Action::Ignore ? "Ignore"
     : action == TxOutputFaultPolicy::Action::Stop ? "Stop" : "Report";
-  LOG_INFO (QString ("TXDIAG showSoundOutError action=%1 jtty=%2 message=%3 fault_ctx_valid=%4 active_ctx_valid=%5 ctx_match=%6 backend_error=%7")
+  LOG_ERROR (QString ("TXDIAG showSoundOutError action=%1 jtty=%2 message=%3 fault_ctx_valid=%4 active_ctx_valid=%5 ctx_match=%6 backend_error=%7")
             .arg (QString::fromLatin1 (action_name)).arg (jtty).arg (error.message)
             .arg (error.context.isValid ()).arg (active.isValid ())
             .arg (error.context.isValid () && active.isValid () && error.context == active)

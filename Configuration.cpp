@@ -7412,7 +7412,7 @@ void Configuration::impl::notify_mode_control (RadioModePolicy::State previous)
 {
   if (previous != radio_mode_policy_.state ())
     {
-      LOG_INFO (QString ("TXDIAG radio_mode_policy transition previous=%1 new=%2 yielded=%3 ready=%4 configured=%5 prepared=%6 prep_failed=%7")
+      LOG_ERROR (QString ("TXDIAG radio_mode_policy transition previous=%1 new=%2 yielded=%3 ready=%4 configured=%5 prepared=%6 prep_failed=%7")
                 .arg (QString::fromLatin1 (txdiagRadioModeStateName (previous)))
                 .arg (QString::fromLatin1 (txdiagRadioModeStateName (radio_mode_policy_.state ())))
                 .arg (radio_mode_policy_.yielded ()).arg (radio_mode_policy_.ready ())
@@ -7488,7 +7488,7 @@ bool Configuration::impl::prepare_radio_mode ()
       send_transceiver (desired);
       result = true;
     }
-  LOG_INFO (QString ("TXDIAG prepare_radio_mode result=%1 reason=%2 desired=%3 previous=%4 state=%5 ready=%6 yielded=%7 rig_mode=%8 have_rig=%9")
+  LOG_ERROR (QString ("TXDIAG prepare_radio_mode result=%1 reason=%2 desired=%3 previous=%4 state=%5 ready=%6 yielded=%7 rig_mode=%8 have_rig=%9")
             .arg (result).arg (QString::fromLatin1 (reason)).arg (txdiagModeName (desired))
             .arg (QString::fromLatin1 (txdiagRadioModeStateName (previous)))
             .arg (QString::fromLatin1 (txdiagRadioModeStateName (radio_mode_policy_.state ())))
@@ -7503,7 +7503,7 @@ void Configuration::impl::handle_mode_status (Transceiver::ModeStatus const& sta
   auto const previous = radio_mode_policy_.state ();
   radio_mode_policy_.configure (configured_mode ());
   radio_mode_policy_.observe (status, sequence);
-  LOG_INFO (QString ("TXDIAG handle_mode_status kind=%1 rig_mode=%2 configured=%3 sequence=%4 previous=%5 new=%6 ready=%7 yielded=%8")
+  LOG_ERROR (QString ("TXDIAG handle_mode_status kind=%1 rig_mode=%2 configured=%3 sequence=%4 previous=%5 new=%6 ready=%7 yielded=%8")
             .arg (QString::fromLatin1 (txdiagModeStatusKindName (status.kind)))
             .arg (txdiagModeName (status.mode))
             .arg (txdiagModeName (configured_mode ()))

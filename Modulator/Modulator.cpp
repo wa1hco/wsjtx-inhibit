@@ -134,7 +134,7 @@ void Modulator::startAt (TxEvidence::TxRequest request, AudioOutputSink * stream
       && (actualStartMs < request.start_window_open_ms
           || actualStartMs > request.start_window_close_ms))
     {
-      LOG_INFO (QString ("TXDIAG Modulator::startAt constrained_window_reject mode=%1 tuning=%2 actualStartMs=%3 open=%4 close=%5")
+      LOG_ERROR (QString ("TXDIAG Modulator::startAt constrained_window_reject mode=%1 tuning=%2 actualStartMs=%3 open=%4 close=%5")
                 .arg (request.mode).arg (request.tuning).arg (actualStartMs)
                 .arg (request.start_window_open_ms).arg (request.start_window_close_ms));
       Q_EMIT constrainedStartDecided (request.session_id.value (),
@@ -215,7 +215,7 @@ void Modulator::startAt (TxEvidence::TxRequest request, AudioOutputSink * stream
                                                m_silentFrames, m_ic, m_tuning, m_bFastMode,
                                                !m_cwId.isEmpty (),
                                                m_symbolsLength, m_nsps, m_TRperiod);
-  LOG_INFO (QString ("TXDIAG Modulator::startAt starting mode=%1 tuning=%2 stream=%3 silentFrames=%4 ic=%5 mstr=%6 period=%7")
+  LOG_ERROR (QString ("TXDIAG Modulator::startAt starting mode=%1 tuning=%2 stream=%3 silentFrames=%4 ic=%5 mstr=%6 period=%7")
             .arg (request.mode).arg (m_tuning).arg (stream != nullptr)
             .arg (static_cast<qulonglong> (m_silentFrames)).arg (m_ic)
             .arg (mstr).arg (m_TRperiod));
@@ -226,7 +226,7 @@ void Modulator::startAt (TxEvidence::TxRequest request, AudioOutputSink * stream
     }
   else
     {
-      LOG_INFO (QStringLiteral ("TXDIAG Modulator::startAt no audio output stream assigned"));
+      LOG_ERROR (QStringLiteral ("TXDIAG Modulator::startAt no audio output stream assigned"));
       qDebug () << "Modulator::start: no audio output stream assigned";
     }
   Q_EMIT txSourceCommitted (committedStart);

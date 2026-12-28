@@ -4372,14 +4372,14 @@ void MainWindow::startTxAudioAfterPttDelay ()
 {
   if (!m_tx_when_ready || !g_iptt || !m_config.radio_mode_ready ())
     {
-      LOG_INFO (QString ("TXDIAG startTxAudioAfterPttDelay return tx_when_ready=%1 iptt=%2 radio_mode_ready=%3 yielded=%4")
+      LOG_ERROR (QString ("TXDIAG startTxAudioAfterPttDelay return tx_when_ready=%1 iptt=%2 radio_mode_ready=%3 yielded=%4")
                 .arg (m_tx_when_ready)
                 .arg (g_iptt)
                 .arg (m_config.radio_mode_ready ())
                 .arg (m_config.radio_mode_yielded ()));
       return;
     }
-  LOG_INFO (QString ("TXDIAG startTxAudioAfterPttDelay starting ptt1Timer mode=%1 tune=%2")
+  LOG_ERROR (QString ("TXDIAG startTxAudioAfterPttDelay starting ptt1Timer mode=%1 tune=%2")
             .arg (m_mode).arg (m_tune));
 
   auto delay_ms = static_cast<int> (1000 * m_config.txDelay ());
@@ -4390,19 +4390,19 @@ void MainWindow::startTxAudioAfterPttDelay ()
 
 void MainWindow::handleRadioModeControl (bool yielded, bool ready)
 {
-  LOG_INFO (QString ("TXDIAG handleRadioModeControl yielded=%1 ready=%2 auto=%3 tune=%4 jtty=%5 tx_when_ready=%6 iptt=%7")
+  LOG_ERROR (QString ("TXDIAG handleRadioModeControl yielded=%1 ready=%2 auto=%3 tune=%4 jtty=%5 tx_when_ready=%6 iptt=%7")
             .arg (yielded).arg (ready).arg (m_auto).arg (m_tune)
             .arg (m_jttyTxLifecycle.active ()).arg (m_tx_when_ready).arg (g_iptt));
   if (yielded)
     {
-      LOG_INFO (QStringLiteral ("TXDIAG handleRadioModeControl branch=yielded_stop"));
+      LOG_ERROR (QStringLiteral ("TXDIAG handleRadioModeControl branch=yielded_stop"));
       m_jttyLiveEntryArmed = false;
       m_jttyAutoAdvanceIdleTimer.stop ();
       requestTxStop (TxEvidence::TxStopReason::Error);
     }
   else if (ready && (m_auto || m_tune || m_jttyTxLifecycle.active ()))
     {
-      LOG_INFO (QStringLiteral ("TXDIAG handleRadioModeControl branch=ready_start_tx_audio"));
+      LOG_ERROR (QStringLiteral ("TXDIAG handleRadioModeControl branch=ready_start_tx_audio"));
       setXIT (ui->TxFreqSpinBox->value ());
       if (m_tune && m_tci_audio) m_config.transceiver_tune (true);
       startTxAudioAfterPttDelay ();
@@ -8735,19 +8735,19 @@ bool MainWindow::startTx2()
 {
   if (!m_config.radio_mode_ready ())
     {
-      LOG_INFO (QString ("TXDIAG startTx2 early_return=radio_mode_not_ready yielded=%1 tune=%2 mode=%3 iptt=%4")
+      LOG_ERROR (QString ("TXDIAG startTx2 early_return=radio_mode_not_ready yielded=%1 tune=%2 mode=%3 iptt=%4")
                 .arg (m_config.radio_mode_yielded ()).arg (m_tune).arg (m_mode).arg (g_iptt));
       return false;
     }
   if (jttyDrainInProgress())
     {
-      LOG_INFO (QStringLiteral ("TXDIAG startTx2 early_return=jtty_drain_in_progress"));
+      LOG_ERROR (QStringLiteral ("TXDIAG startTx2 early_return=jtty_drain_in_progress"));
       return false;
     }
   bool const jtty = m_jttyTxLifecycle.active () && !m_tune;
   if (m_mode == "JTTY" && !m_tune
       && (!jtty || jttyTxCommittedSamples () <= 0)) {
-    LOG_INFO (QString ("TXDIAG startTx2 early_return=jtty_no_committed_samples jtty=%1 samples=%2")
+    LOG_ERROR (QString ("TXDIAG startTx2 early_return=jtty_no_committed_samples jtty=%1 samples=%2")
               .arg (jtty).arg (jttyTxCommittedSamples ()));
     return false;
   }
@@ -8776,7 +8776,7 @@ bool MainWindow::startTx2()
     auto const beaconPlanId = m_beaconTxController.txPlanId ();
     auto const beaconMessage = !m_tune
       && m_beaconTxController.txLifecycle () == BeaconTx::TxLifecycle::StartRequested;
-    LOG_INFO (QString ("TXDIAG startTx2 dispatching transmit mode=%1 tune=%2 tci=%3 snr=%4")
+    LOG_ERROR (QString ("TXDIAG startTx2 dispatching transmit mode=%1 tune=%2 tci=%3 snr=%4")
               .arg (m_mode).arg (m_tune).arg (tci_active).arg (snr));
     transmit (snr);
     if (beaconMessage)
@@ -8804,7 +8804,7 @@ bool MainWindow::startTx2()
         m_beaconTxController.txPlanId (), false));
       if (m_transmitting) stopTx ();
     }
-  LOG_INFO (QString ("TXDIAG startTx2 early_return=modulator_already_active mode=%1 tune=%2 tci=%3")
+  LOG_ERROR (QString ("TXDIAG startTx2 early_return=modulator_already_active mode=%1 tune=%2 tci=%3")
             .arg (m_mode).arg (m_tune).arg (tci_active));
   return false;
 }
@@ -13401,7 +13401,7 @@ void MainWindow::dispatchTxRequest (TxEvidence::TxRequest const& request)
     : m_tci_audio;
   if (useTciAudio)
     {
-      LOG_INFO (QString ("TXDIAG dispatchTxRequest branch=tci mode=%1 tuning=%2")
+      LOG_ERROR (QString ("TXDIAG dispatchTxRequest branch=tci mode=%1 tuning=%2")
                 .arg (request.mode).arg (request.tuning));
       if (!request.tuning && rigTuneTimer.isActive ())
         {
@@ -13414,12 +13414,12 @@ void MainWindow::dispatchTxRequest (TxEvidence::TxRequest const& request)
     }
   else if (request.mode == QStringLiteral ("JTTY") && !request.tuning)
     {
-      LOG_INFO (QStringLiteral ("TXDIAG dispatchTxRequest branch=jtty_stream"));
+      LOG_ERROR (QStringLiteral ("TXDIAG dispatchTxRequest branch=jtty_stream"));
       Q_EMIT startJttyStream (request, m_soundOutput);
     }
   else
     {
-      LOG_INFO (QString ("TXDIAG dispatchTxRequest branch=sendMessage mode=%1 tuning=%2 period=%3 freq=%4")
+      LOG_ERROR (QString ("TXDIAG dispatchTxRequest branch=sendMessage mode=%1 tuning=%2 period=%3 freq=%4")
                 .arg (request.mode).arg (request.tuning)
                 .arg (request.tr_period_s).arg (request.frequency_hz));
       auto localRequest = request;

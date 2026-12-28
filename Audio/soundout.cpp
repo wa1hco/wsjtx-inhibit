@@ -131,7 +131,7 @@ void SoundOutput::restart (QIODevice * source, TxEvidence::TxPlaybackContext con
       format.setByteOrder (QAudioFormat::Endian (QSysInfo::ByteOrder));
       return format;
     } (m_device, m_channels));
-  LOG_INFO (QString ("TXDIAG SoundOutput::restart device=%1 null=%2 format_supported=%3 channels=%4 source=%5")
+  LOG_ERROR (QString ("TXDIAG SoundOutput::restart device=%1 null=%2 format_supported=%3 channels=%4 source=%5")
             .arg (m_device.deviceName ()).arg (m_device.isNull ())
             .arg (format_supported).arg (m_channels).arg (source != nullptr));
   if (m_stream)
@@ -187,7 +187,7 @@ void SoundOutput::restart (QIODevice * source, TxEvidence::TxPlaybackContext con
     }
   if (!failure.isEmpty ())
     {
-      LOG_INFO (QString ("TXDIAG SoundOutput::restart failed device=%1 null=%2 failure=%3")
+      LOG_ERROR (QString ("TXDIAG SoundOutput::restart failed device=%1 null=%2 failure=%3")
                 .arg (m_device.deviceName ()).arg (m_device.isNull ()).arg (failure));
       publishUnavailableTxPlayoutSnapshot (true, failure);
       Q_EMIT error ({context, TxEvidence::TxBackendError::Open, failure});
@@ -204,7 +204,7 @@ void SoundOutput::restart (QIODevice * source, TxEvidence::TxPlaybackContext con
     }
   m_stream->setCategory ("production");
   m_stream->start (source);
-  LOG_INFO (QString ("TXDIAG SoundOutput::restart after_start device=%1 state=%2 error=%3 bufferSize=%4 periodSize=%5")
+  LOG_ERROR (QString ("TXDIAG SoundOutput::restart after_start device=%1 state=%2 error=%3 bufferSize=%4 periodSize=%5")
             .arg (m_device.deviceName ())
             .arg (QString::fromLatin1 (txdiagAudioStateName (m_stream->state ())))
             .arg (QString::fromLatin1 (txdiagAudioErrorName (m_stream->error ())))
@@ -356,14 +356,14 @@ void SoundOutput::handleStateChanged (QAudio::State newState,
 {
   if (!m_stream || context != m_context || backendStartSequence != m_backendStartSequence)
     {
-      LOG_INFO (QString ("TXDIAG SoundOutput::stateChanged ignored newState=%1 have_stream=%2 ctx_match=%3 seq_match=%4")
+      LOG_ERROR (QString ("TXDIAG SoundOutput::stateChanged ignored newState=%1 have_stream=%2 ctx_match=%3 seq_match=%4")
                 .arg (QString::fromLatin1 (txdiagAudioStateName (newState)))
                 .arg (m_stream != nullptr)
                 .arg (context == m_context)
                 .arg (backendStartSequence == m_backendStartSequence));
       return;
     }
-  LOG_INFO (QString ("TXDIAG SoundOutput::stateChanged state=%1 error=%2 device=%3")
+  LOG_ERROR (QString ("TXDIAG SoundOutput::stateChanged state=%1 error=%2 device=%3")
             .arg (QString::fromLatin1 (txdiagAudioStateName (newState)))
             .arg (QString::fromLatin1 (txdiagAudioErrorName (m_stream->error ())))
             .arg (m_device.deviceName ()));
