@@ -389,7 +389,7 @@ add_executable (test_tx_inhibit_thread_priority
   test_tx_inhibit_thread_priority.cpp
 )
 target_link_libraries (test_tx_inhibit_thread_priority ${WSJT_QT_PACKAGE}::Test)
-add_test (NAME test_tx_inhibit_thread_priority COMMAND test_tx_inhibit_thread_priority)
+wsjt_add_qt_test (test_tx_inhibit_thread_priority test_tx_inhibit_thread_priority)
 
 add_executable (test_pin_combiner
   test_pin_combiner.cpp
@@ -398,7 +398,7 @@ target_link_libraries (test_pin_combiner ${WSJT_QT_PACKAGE}::Test)
 if (UNIX AND NOT APPLE)
   target_link_libraries (test_pin_combiner util)
 endif ()
-add_test (NAME test_pin_combiner COMMAND test_pin_combiner)
+wsjt_add_qt_test (test_pin_combiner test_pin_combiner)
 
 add_executable (test_keying_monitor
   ${CMAKE_SOURCE_DIR}/tools/inhibit-agent/test_keying_monitor.cpp
