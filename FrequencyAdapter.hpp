@@ -128,6 +128,8 @@ public:
         path.sent = false;
         path.deferred = true;
         translated.retry = true;
+        // The refused request's own offset does not apply to the frequency the radio is on.
+        if (result.refused) translated.applied = decode (result.request.path, result.applied);
         path.conflict_serial.reset ();
         return translated;
       }
@@ -239,6 +241,11 @@ public:
       ? mapping.request.target : mapping.projection.decode (value);
   }
   Snapshot snapshot (RigFrequency::Path which) const { return slot (which).state; }
+  std::optional<Mapping> latest (RigFrequency::Path which) const
+  {
+    auto const& state = slot (which).state;
+    return state.queued ? state.queued : state.pending ? state.pending : state.established;
+  }
 
   std::optional<Radio::Frequency> latest_target (RigFrequency::Path which, bool include_established) const
   {

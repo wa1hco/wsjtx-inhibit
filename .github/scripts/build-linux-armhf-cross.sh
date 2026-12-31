@@ -11,6 +11,15 @@ case "$ARMHF_BUILD_ONLY" in
   true|false) ;;
   *) echo "ARMHF_BUILD_ONLY must be true or false" >&2; exit 2 ;;
 esac
+ARMHF_PACKAGE_ONLY="${ARMHF_PACKAGE_ONLY:-false}"
+case "$ARMHF_PACKAGE_ONLY" in
+  true|false) ;;
+  *) echo "ARMHF_PACKAGE_ONLY must be true or false" >&2; exit 2 ;;
+esac
+if [ "$ARMHF_BUILD_ONLY" = true ] && [ "$ARMHF_PACKAGE_ONLY" = true ]; then
+  echo "ARMHF build-only jobs must compile the full test suite" >&2
+  exit 2
+fi
 if [ "$ARCH" != armhf ]; then
   echo "build-linux-armhf-cross.sh supports only arch=armhf" >&2
   exit 2
@@ -60,9 +69,23 @@ if [ "$qt_major" = 6 ]; then
     -DWSJTX_QT_RELEASE_METADATA_DIR="$metadata"
   )
 fi
+qt_ads_dir="$ARMHF_SYSROOT$LINUX_QT_ADS_PREFIX/lib/cmake/qtadvanceddocking-qt${qt_major}"
+if [ ! -f "$qt_ads_dir/qtadvanceddocking-qt${qt_major}Config.cmake" ]; then
+  ads_qt_args=()
+  if [ "$qt_major" = 6 ]; then
+    ads_qt_args=(--qt-prefix "$ARMHF_SYSROOT$ARMHF_QT6_PREFIX" --qt-host-path "$ARMHF_QT6_HOST_PREFIX")
+  fi
+  .github/scripts/build-qt-ads.sh \
+    --qt-major "$qt_major" \
+    "${ads_qt_args[@]}" \
+    --prefix "$LINUX_QT_ADS_PREFIX" \
+    --staging-prefix "$ARMHF_SYSROOT$LINUX_QT_ADS_PREFIX" \
+    --toolchain-file /work/.github/cmake/armhf-toolchain.cmake
+fi
 started="$(date +%s)"
 cmake -S . -B wsjtx-build \
   "${qt_args[@]}" \
+  -D"qtadvanceddocking-qt${qt_major}_DIR=$qt_ads_dir" \
   -DBoost_USE_STATIC_LIBS=ON \
   -DBOOST_ROOT="$ARMHF_SYSROOT$LINUX_BOOST_PREFIX" \
   -DBOOST_INCLUDEDIR="$ARMHF_SYSROOT$LINUX_BOOST_PREFIX/include" \
@@ -77,6 +100,7 @@ cmake -S . -B wsjtx-build \
   -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
   -DWSJT_SKIP_MANPAGES=ON \
   -DWSJT_ENABLE_TESTS=ON \
+  -DWSJT_ARMHF_PACKAGE_ONLY="$ARMHF_PACKAGE_ONLY" \
   -DWSJT_CAPTURE_QTTEST_REPORTS=ON \
   -DWSJT_FORTRAN_LIBRARY_VARIANTS=OPENMP_ONLY \
   -DWSJT_RELEASE_CHANNEL="$WSJT_RELEASE_CHANNEL" \

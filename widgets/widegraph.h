@@ -12,6 +12,7 @@
 #include "JttySpectrum.hpp"
 #include "WaterfallCalls.hpp"
 #include "Theme.hpp"
+#include "plotter.h"
 
 #define MAX_SCREENSIZE 2048
 
@@ -20,7 +21,12 @@ namespace Ui {
 }
 
 class QSettings;
-class Configuration;
+class DockWorkspace;
+
+namespace ads
+{
+  class CDockWidget;
+}
 
 class WideGraph : public QWidget
 {
@@ -28,6 +34,7 @@ class WideGraph : public QWidget
 
 public:
   explicit WideGraph(QSettings *, QWidget *parent = 0);
+  ads::CDockWidget * addToWorkspace (DockWorkspace& workspace);
   ~WideGraph ();
 
   void   dataSink2(float s[], float df3, int ihsym, int ndiskdata, float pdB);
@@ -43,8 +50,13 @@ public:
                      float frequency, double periodSeconds, QString const& myCall,
                      QString const& line);
   void   clearCalls ();
+  void   removeCallLabels (std::function<bool (QString const&, WaterfallCalls::Kind)> const&);
+  void   removeCallLabelsWhere (std::function<bool (QString const&, WaterfallCalls::Kind, QString const&)> const&);
   // JTTY: a WAV file's labels stay until the next file or until live decodes.
   void   setJttyCallsFromFile (bool fromFile);
+  // Width of a signal of the current mode, and the Rx and Tx bars drawn for it.
+  float  signalBandwidth () const;
+  CPlotter::AudioBars audioBars () const;
   void   setRxFreq(int n);
   int    rxFreq();
   int    nStartFreq();
@@ -97,6 +109,7 @@ public slots:
   void setDialFreq(double d);
 
 protected:
+  bool eventFilter (QObject *, QEvent *) override;
   void keyPressEvent (QKeyEvent *e) override;
   void closeEvent (QCloseEvent *) override;
 
@@ -122,6 +135,11 @@ private slots:
   void on_sbPercent2dPlot_valueChanged(int n);
 
 private:
+  void setCompactControls (bool compact);
+  int currentControlRowWidth (bool preferred) const;
+  void invalidateControlMetrics ();
+  void refreshControlMetrics ();
+  void updateControlLayout ();
   void readPalette ();
   void replot();
   void drawJttyAverage ();
@@ -135,13 +153,18 @@ private:
   QDir m_palettes_path;
   WFPalette m_userPalette;
   QString m_paletteEditorTooltip;
+  bool m_compactControls = false;
+  bool m_controlMetricsDirty = true;
+  bool m_updatingControls = false;
+  int m_fullRowWidth = 0;
+  int m_compactRowWidth = 0;
+  int m_compactMinWidth = 0;
 
   double m_tr0;
   double m_TRperiod;
 
   qint32 m_waterfallAvg;
   qint32 m_nsps;
-  qint32 m_fMax;
   qint32 m_nSubMode;
   qint32 m_nsmo;
   qint32 m_Percent2DScreen;
@@ -158,7 +181,7 @@ private:
   QString m_rxBand;
   QString m_mode;
   QString m_waterfallPalette;  
-  float   m_swide[MAX_SCREENSIZE];
+  float   m_swide[MAX_SCREENSIZE] {};
   std::array<double, JttySpectrumFrame::BinCount> m_jttySpectrumSum {};
   JttyWaterfallRow m_jttyAverageRow;
   JttyWaterfallRow m_jttyLastRow;

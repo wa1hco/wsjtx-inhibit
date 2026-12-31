@@ -2,8 +2,9 @@
 # Build, test, and package the Ubuntu 24.04 inhibit .deb.
 #
 # The package links Qt, FFTW, and the other runtime libraries from Ubuntu so
-# `apt install` is enough. Boost 1.92 (with the queue patch) and Hamlib 4.7.2
-# are static, so the installed program does not need LD_LIBRARY_PATH.
+# `apt install` is enough. Boost 1.92 (with the queue patch), Hamlib 4.7.2,
+# and Qt-ADS 5.1.1 are static, so the installed program does not need
+# LD_LIBRARY_PATH.
 set -euo pipefail
 
 usage() {
@@ -32,6 +33,7 @@ fi
 source_dir="$(cd "$source_dir" && pwd)"
 boost_prefix="${boost_prefix:-$source_dir/.deps/boost}"
 hamlib_prefix="${hamlib_prefix:-$source_dir/.deps/hamlib}"
+qt_ads_prefix="${qt_ads_prefix:-$source_dir/.deps/qt-ads}"
 build_dir="${INHIBIT_BUILD_DIR:-$source_dir/wsjtx-build}"
 jobs="${CMAKE_BUILD_PARALLEL_LEVEL:-$(nproc)}"
 
@@ -69,6 +71,16 @@ if [ ! -f "$hamlib_prefix/lib/pkgconfig/hamlib.pc" ]; then
   exit 1
 fi
 
+if [ ! -f "$qt_ads_prefix/lib/cmake/qtadvanceddocking-qt5/qtadvanceddocking-qt5Config.cmake" ]; then
+  echo "Building Qt-ADS into ${qt_ads_prefix}"
+  rm -rf "$qt_ads_prefix"
+  "$source_dir/.github/scripts/build-qt-ads.sh" --qt-major 5 --prefix "$qt_ads_prefix"
+fi
+if [ ! -f "$qt_ads_prefix/lib/cmake/qtadvanceddocking-qt5/qtadvanceddocking-qt5Config.cmake" ]; then
+  echo "Qt-ADS CMake config was not installed" >&2
+  exit 1
+fi
+
 label="$(python3 "$source_dir/.github/scripts/inhibit-release-identity.py" --root "$source_dir" \
   | python3 -c 'import json,sys; print(json.load(sys.stdin)["label"])')"
 echo "Packaging WSJT-X ${label}"
@@ -81,10 +93,11 @@ else
   launch_c=""
 fi
 
-# v3.3.0-beta14 defaults to Qt 6.12, which Ubuntu 24.04 does not ship.
+# v3.3.0-beta16 defaults to Qt 6.12, which Ubuntu 24.04 does not ship.
 # This package links the distro Qt 5.15 so apt can install it. The Windows
 # installer follows upstream and builds Qt 6. Inhibit targets use
-# ${WSJT_QT_PACKAGE}, so either major links them.
+# ${WSJT_QT_PACKAGE}, so either major links them. Qt-ADS is required for
+# either major.
 # shellcheck disable=SC2086
 cmake -S "$source_dir" -B "$build_dir" \
   -DCMAKE_BUILD_TYPE=Release \
@@ -96,7 +109,7 @@ cmake -S "$source_dir" -B "$build_dir" \
   -DBoost_DIR="${boost_prefix}/lib/cmake/Boost-${BOOST_VERSION}" \
   -DCMAKE_FIND_PACKAGE_PREFER_CONFIG=ON \
   -DBoost_NO_BOOST_CMAKE=OFF \
-  -DCMAKE_PREFIX_PATH="${hamlib_prefix}" \
+  -DCMAKE_PREFIX_PATH="${hamlib_prefix};${qt_ads_prefix}" \
   -DWSJT_SKIP_MANPAGES=ON \
   -DWSJT_ENABLE_TESTS=ON \
   -DWSJT_FORTRAN_LIBRARY_VARIANTS=OPENMP_ONLY \

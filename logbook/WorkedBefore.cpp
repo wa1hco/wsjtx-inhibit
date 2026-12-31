@@ -1,6 +1,7 @@
 #include "WorkedBefore.hpp"
 #include "DecodeRules.hpp"
 #include "AdifQso.hpp"
+#include "AdifLog.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -30,7 +31,6 @@
 #include <QFileInfo>
 #include <QBuffer>
 #include <QFile>
-#include <QLockFile>
 #include <QTimer>
 #include <QTextStream>
 #if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
@@ -41,9 +41,8 @@
 #include <QPointer>
 #include <QSet>
 #include <QVector>
-#include "Configuration.hpp"
+#include "HistorySettings.hpp"
 #include "PerformanceTrace.hpp"
-#include "revision_utils.hpp"
 #include "Logger.hpp"
 #include "qt_helpers.hpp"
 #include "WorkedBeforeLoadState.hpp"
@@ -1436,14 +1435,6 @@ namespace
     }
   };
 
-  QString history_path_key (QString path)
-  {
-#ifdef Q_OS_WIN
-    path = path.toCaseFolded ();
-#endif
-    return path;
-  }
-
   QStringList discover_folder (HistoryFolder const& folder, load_result& result, std::atomic_bool const& stop)
   {
     QStringList matches;
@@ -1677,11 +1668,11 @@ namespace
 class WorkedBefore::impl final
 {
 public:
-  impl (Configuration const * configuration)
+  impl (HistorySettingsStore const * history_settings)
     : construction_trace_ {"logbook.construct"}
-    , configuration_ {configuration}
-    , path_ {configuration->adif_log_file_path ()}
-    , prefixes_ {configuration}
+    , history_settings_ {history_settings}
+    , path_ {history_settings->adif_log_file_path ()}
+    , prefixes_ {history_settings->data_directories ()}
   {
     construction_trace_.finish ();
   }
@@ -1706,7 +1697,7 @@ public:
     };
     QStringList paths {path_};
     QStringList keys {key (path_)};
-    for (auto const& file : configuration_->supplemental_history_files ())
+    for (auto const& file : history_settings_->supplemental_history_files ())
       {
         auto const k = key (file);
         if (keys.contains (k, Qt::CaseSensitive)) continue;
@@ -1721,11 +1712,20 @@ public:
   void start_poll ()
   {
     poll_pending_ = true;
-    poll_future_ = QtConcurrent::run ([paths = watched_paths (), known = watched_] {
+    poll_future_ = QtConcurrent::run ([paths = watched_paths (), known = watched_, log = adif_log (), retry = pending_] {
+        if (retry && log.retry ())
+          {
+            poll_result result;
+            result.what = poll_result::action::Reload;
+            result.primary = paths.first ();
+            return result;
+          }
         return check_sources (paths, known);
       });
     poll_watcher_.setFuture (poll_future_);
   }
+
+  AdifLog adif_log () const {return {path_, history_settings_->writeable_data_dir ()};}
 
   void start_loader ()
   {
@@ -1733,18 +1733,20 @@ public:
     loader_run_ = PerformanceTrace::current_run ();
     {
       PerformanceTrace::Phase prefixes_reload {loader_run_, "logbook.prefixes_reload"};
-      prefixes_.reload (configuration_);
+      prefixes_.reload (history_settings_->data_directories ());
     }
     PerformanceTrace::milestone (loader_run_, "logbook.load_started");
-    async_loader_ = QtConcurrent::run ([primary = path_, files = configuration_->supplemental_history_files (),
-                                       folders = configuration_->supplemental_history_folders (), prefixes = &prefixes_,
+    auto const pending = adif_log ().pending ();
+    pending_ = !pending.isEmpty ();
+    async_loader_ = QtConcurrent::run ([primary = path_, files = history_settings_->supplemental_history_files (), pending,
+                                       folders = history_settings_->supplemental_history_folders (), prefixes = &prefixes_,
                                        run = loader_run_, stop = &stop_requested_] {
         // Baseline for the change check, taken before anything is read so that a
         // write made during the load is noticed afterwards.
         QHash<QString, file_signature> signatures;
         signatures.insert (primary, signature_of (primary, true));
         for (auto const& file : files) signatures.insert (file, signature_of (file));
-        auto result = load_sources (primary, files, folders, prefixes, run, *stop);
+        auto result = load_sources (primary, files + pending, folders, prefixes, run, *stop);
         result.signatures = signatures;
         return result;
       });
@@ -1752,13 +1754,15 @@ public:
   }
 
   PerformanceTrace::Phase construction_trace_;
-  Configuration const * configuration_;
+  HistorySettingsStore const * history_settings_;
   QString path_;
   QHash<QString, file_signature> watched_;
   QTimer * poll_timer_ {nullptr};
   QFutureWatcher<poll_result> poll_watcher_;
   QFuture<poll_result> poll_future_;
   bool poll_pending_ {false};
+  bool pending_ {false};
+  QStringList review_;
   AD1CCty prefixes_;
   QFutureWatcher<load_result> loader_watcher_;
   QFuture<load_result> async_loader_;
@@ -1772,13 +1776,13 @@ public:
   PerformanceTrace::RunId loader_run_ {0};
 };
 
-WorkedBefore::WorkedBefore (Configuration const * configuration)
-  : m_ {configuration}
+WorkedBefore::WorkedBefore (HistorySettingsStore const * history_settings)
+  : m_ {history_settings}
 {
-  Q_ASSERT (configuration);
+  Q_ASSERT (history_settings);
   connect (&m_->loader_watcher_, &QFutureWatcher<load_result>::finished,
            this, &WorkedBefore::handle_loader_finished);
-  connect (configuration, &Configuration::supplemental_history_sources_changed, this, &WorkedBefore::reload);
+  connect (history_settings, &HistorySettingsStore::sources_changed, this, &WorkedBefore::reload);
   connect (QCoreApplication::instance (), &QCoreApplication::aboutToQuit, this, [this] {m_->request_stop ();});
   m_->poll_timer_ = new QTimer {this};
   connect (m_->poll_timer_, &QTimer::timeout, this, [this] {
@@ -1788,13 +1792,14 @@ WorkedBefore::WorkedBefore (Configuration const * configuration)
     });
   connect (&m_->poll_watcher_, &QFutureWatcher<poll_result>::finished, this, [this] {
       m_->poll_pending_ = false;
-      if (m_->stopping () || m_->load_state_.active ()) return;
+      if (m_->stopping ()) return;
       auto const result = m_->poll_watcher_.result ();
+      if (result.primary != m_->path_) return;
       if (poll_result::action::Reload == result.what)
         {
           reload ();
         }
-      else if (poll_result::action::Append == result.what)
+      else if (!m_->load_state_.active () && poll_result::action::Append == result.what)
         {
           // Ignore the result if our own logging or a reload moved the baseline meanwhile;
           // the next check starts again from the current state.
@@ -1893,6 +1898,19 @@ void WorkedBefore::handle_loader_finished ()
       m_->load_status_ += "\n\n" + result.folder_summaries.join ('\n');
       m_->load_status_ += "\n" + tr ("Folder matches may overlap; the overall loaded count represents unique files.");
     }
+  auto const review = m_->adif_log ().for_review ();
+  if (!review.isEmpty ())
+    {
+      m_->history_->coverage = DecodeRules::SourceCoverage::Partial;
+      auto const warning = tr ("Check the ADIF copies listed in Details against %1. Add only missing contacts, "
+                               "then move the copies out of the recovery folder.").arg (QDir::toNativeSeparators (m_->path_));
+      m_->load_status_ = warning + "\n" + m_->load_status_;
+      auto const details = QDir::toNativeSeparators (review.join ('\n'));
+      m_->load_errors_ += "\n" + details;
+      if (review != m_->review_) Q_EMIT adif_status (warning, details);
+    }
+  m_->review_ = review;
+  if (m_->pending_) m_->load_status_.prepend (tr ("QSOs saved locally. Retrying the ADIF log. "));
   QString cty_ver = m_->prefixes_.version();
   auto const error = m_->load_errors_;
   LOG_DEBUG(QString{"WorkedBefore::reload: CTY.DAT version %1"}.arg (cty_ver));
@@ -1923,7 +1941,7 @@ QString WorkedBefore::cty_version () const
 void WorkedBefore::reload ()
 {
   if (m_->stopping ()) return;
-  auto const path = m_->configuration_->adif_log_file_path ();
+  auto const path = m_->history_settings_->adif_log_file_path ();
   if (path != m_->path_)
     {
       m_->path_ = path;
@@ -1970,38 +1988,12 @@ QString const& WorkedBefore::load_errors () const
 
 QStringList WorkedBefore::normalize_history_files (QStringList const& files, QString const& primary_path)
 {
-  QStringList result;
-  QStringList seen {history_path_key (QDir::cleanPath (QFileInfo {primary_path}.absoluteFilePath ()))};
-  for (auto const& path : files)
-    {
-      if (path.isEmpty ()) continue;
-      auto absolute = QDir::cleanPath (QFileInfo {path}.absoluteFilePath ());
-      auto key = history_path_key (absolute);
-      if (!seen.contains (key))
-        {
-          seen.append (key);
-          result.append (absolute);
-        }
-    }
-  return result;
+  return ::normalize_history_files (files, primary_path);
 }
 
 HistoryFolders WorkedBefore::normalize_history_folders (HistoryFolders const& folders)
 {
-  HistoryFolders result;
-  QSet<QString> seen;
-  for (auto const& folder : folders)
-    {
-      if (folder.path.isEmpty ()) continue;
-      auto absolute = QDir::cleanPath (QFileInfo {folder.path}.absoluteFilePath ());
-      auto key = history_path_key (absolute);
-      if (!seen.contains (key))
-        {
-          seen.insert (key);
-          result.append ({absolute, folder.include_subfolders});
-        }
-    }
-  return result;
+  return ::normalize_history_folders (folders);
 }
 
 AD1CCty const * WorkedBefore::countries () const
@@ -2011,22 +2003,15 @@ AD1CCty const * WorkedBefore::countries () const
 
 bool WorkedBefore::erase_log ()
 {
-  QLockFile lock {m_->path_ + ".lock"};
-  lock.setStaleLockTime (30000);
-  if (!lock.tryLock (2000))
+  if (!m_->adif_log ().erase ())
     {
-      LOG_WARN ("Could not lock ADIF log file to erase it: " << m_->path_);
+      LOG_WARN ("Could not erase ADIF log file: " << m_->path_);
+      return false;
     }
-  bool const erased = !QFile::exists (m_->path_) || QFile::remove (m_->path_);
-  if (!erased) LOG_ERROR ("Could not erase ADIF log file: " << m_->path_);
-  lock.unlock ();
-  if (erased)
-    {
-      m_->added_during_load_.clear ();
-      m_->evidence_added_during_load_.clear ();
-    }
+  m_->added_during_load_.clear ();
+  m_->evidence_added_during_load_.clear ();
   reload ();
-  return erased;
+  return true;
 }
 
 bool WorkedBefore::add (QString const& call
@@ -2037,70 +2022,16 @@ bool WorkedBefore::add (QString const& call
 {
   if (call.size ())
     {
-      auto const& entity = m_->prefixes_.lookup (call);
-      QFile file {m_->path_};
-      ensure_parent_directory (file.fileName ());
-      // Other WSJT-X instances may share this file. Appends are serialised
-      // between instances that use the lock; the record is written in one call.
-      QLockFile lock {m_->path_ + ".lock"};
-      lock.setStaleLockTime (30000);
-      if (!lock.tryLock (2000))
+      auto const appended = m_->adif_log ().append (ADIF_record);
+      if (appended.state == AdifLog::Append::Failed) return false;
+      if (appended.state == AdifLog::Append::Pending)
         {
-          LOG_WARN ("Could not lock ADIF log file, appending anyway: " << m_->path_);
-        }
-      if (!file.open(QIODevice::WriteOnly | QIODevice::Append))
-        {
-          LOG_ERROR ("Error opening ADIF log file for append: " << file.fileName ()
-                     << " - " << file.errorString ());
-          return false;
+          m_->pending_ = true;
         }
       else
         {
-          auto const size_at_open = file.size ();
-          QByteArray bytes;
-          QTextStream out {&bytes};
-          if (!size_at_open)
-            {
-              auto ts = QDateTime::currentDateTimeUtc ().toString ("yyyyMMdd HHmmss");
-              auto ver = version (true);
-              out <<            // new file
-                QString {
-                  "ADIF Export\n"
-                  "<adif_ver:5>3.1.8\n"
-                  "<created_timestamp:15>%0\n"
-                  "<programid:6>WSJT-X\n"
-                  "<programversion:%1>%2\n"
-                  "<eoh>"
-                    }.arg (ts).arg (ver.size ()).arg (ver)
-                  <<
-#if QT_VERSION < QT_VERSION_CHECK(5, 15, 0)
-                 endl
-#else
-                 Qt::endl
-#endif
-                 ;
-            }
-          out << ADIF_record << " <eor>" <<
-#if QT_VERSION < QT_VERSION_CHECK(5, 15, 0)
-                 endl
-#else
-                 Qt::endl
-#endif
-                 ;
-          out.flush ();
-#ifdef Q_OS_WIN
-          bytes.replace ("\n", "\r\n");
-#endif
-          file.seek (file.size ()); // on Windows Qt's append mode is fixed when the file is opened, so another writer may have extended it since
-          if (file.write (bytes) != bytes.size () || !file.flush ())
-            {
-              LOG_ERROR ("Error writing ADIF log file: " << file.fileName ()
-                         << " - " << file.errorString ());
-              // Do not leave half a record for the next one, unless another writer may have appended.
-              if (lock.isLocked ()) file.resize (size_at_open);
-              return false;
-            }
-          file.close ();
+          auto const size_at_open = appended.offset;
+          auto const& bytes = appended.bytes;
           // Our own append must not look like a change made by someone else, unless
           // another writer also appended since the last read. Judge that from the
           // size seen on the open file, not from possibly cached directory metadata.
@@ -2114,6 +2045,7 @@ bool WorkedBefore::add (QString const& call
               known->anchor = (known->anchor + bytes).right (anchor_size);
             }
         }
+      auto const& entity = m_->prefixes_.lookup (call);
       std::atomic_bool const no_stop {false};
       auto const record = inspect_adif_record (QString::fromUtf8 (ADIF_record), no_stop);
       auto const date = adif_date (record.fields.value ("QSO_DATE"));
@@ -2133,6 +2065,8 @@ bool WorkedBefore::add (QString const& call
           insert_worked (m_->added_during_load_, entry);
           m_->evidence_added_during_load_.append (evidence);
         }
+      if (appended.state == AdifLog::Append::Pending)
+        Q_EMIT adif_status (tr ("QSO with %1 saved locally. Retrying the ADIF log.").arg (call), {});
     }
   return true;
 }
@@ -2170,7 +2104,7 @@ bool WorkedBefore::country_worked (QString const& country, QString const& mode, 
 bool WorkedBefore::grid_worked (QString const& grid, QString const& mode, QString const& band) const
 {
   auto gridsquare = grid.left (4).toUpper ();
-  if (m_->configuration_->highlight_only_fields ())
+  if (m_->history_settings_->highlight_only_fields ())
     {
       // can't use a direct set find operation or a set operation with
       // a (CompatibleKey, CompatibleCompare) concept so we must

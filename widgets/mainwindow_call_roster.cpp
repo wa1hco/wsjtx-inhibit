@@ -61,12 +61,27 @@ void MainWindow::syncActiveStationsContext ()
   m_callRosterModel->setUseMiles (m_config.miles ());
   if (!sameReception (reception, m_callRosterReception))
     {
-      m_callRosterModel->clearStations ();
+      if (reception.receiveCall () != m_callRosterReception.receiveCall ())
+        {
+          m_callRosterModel->clearAll ();
+          m_callRosterModel->setActiveContext (reception.band, reception.mode);
+        }
+      else if (reception.band != m_callRosterModel->activeBand ())
+        {
+          m_callRosterModel->setActiveContext (reception.band, reception.mode);
+        }
+      else
+        {
+          m_callRosterModel->clearStations ();
+          m_callRosterModel->setActiveContext (reception.band, reception.mode);
+        }
       m_callRosterReception = reception;
     }
   if (m_ActiveStationsWidget)
     {
-      m_ActiveStationsWidget->setArrlDigiMode (reception.specOp == SpecOp::ARRL_DIGI);
+      m_ActiveStationsWidget->setStationContext (reception.receiveCall (), reception.myGrid,
+                                                 reception.band, reception.mode,
+                                                 reception.specOp == SpecOp::ARRL_DIGI);
       updateCallRosterCallAvailability ();
     }
 }
@@ -218,6 +233,8 @@ void MainWindow::updateCallRosterEntry (CallRosterEntry& entry, DecodedText cons
     }
   if (ui->actionHighlight_Whitelist_entries->isChecked () && matchesHighlightWhitelist (entry.call))
     sender_role = Theme::Text::Whitelist;
+  if (!entry.call.isEmpty () && isStationHidden (entry.call) && !isActiveQsoPartner (entry.call))
+    sender_role = Theme::Text::Blocked;
   entry.senderHighlightStyle = {};
   if (sender_role || effects.sender_background.isValid () || effects.sender_foreground.isValid ())
     entry.senderHighlightStyle = Theme::TextStyle {{effects.sender_background, effects.sender_foreground}, sender_role};
@@ -271,6 +288,12 @@ void MainWindow::callFromRoster (QString const& call, quint64, Qt::KeyboardModif
   if (decoded.fields ().sender != entry->call)
     {
       rejected (tr ("That station is no longer available on the current band/mode."));
+      return;
+    }
+  if (modifiers == Qt::AltModifier)
+    {
+      selectStationWithoutTx (entry->call, entry->grid, entry->reception.mode,
+                              entry->audioFreq, entry->snr, decoded.timeInSeconds ());
       return;
     }
   // Aggregated roster rows only keep the latest decode; rewrite a directed final 73

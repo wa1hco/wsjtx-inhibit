@@ -369,7 +369,7 @@ The native Linux summaries show compiler cache hits, compilation and test durati
 
 ### ARMHF validation
 
-GitHub [retired native 32-bit ARM execution](https://github.blog/changelog/2026-11-12-actions-for-arm32-linux-windows-retirement/) on hosted runners. Full CI, release candidates and public releases cross-compile and audit the application and test binaries for both Debian Bookworm and Trixie. Under ARMv7 QEMU, CI verifies the runtime, builds and checks the DEB, RPM, AppImage and CLI archives, exercises the small shared-memory failure path and starts the installed DEB in a clean Debian container. These jobs skip CTest because many decoder tests exceed their timeouts under emulation.
+GitHub [retired native 32-bit ARM execution](https://github.blog/changelog/2026-11-12-actions-for-arm32-linux-windows-retirement/) on hosted runners. Full CI, release candidates and public releases cross-compile and audit the application, command-line tools and shared-memory test for both Debian Bookworm and Trixie. Build-only cache warmers and the optional CTest profiles also compile and audit the full test suite. Under ARMv7 QEMU, CI verifies the runtime, builds and checks the DEB, RPM, AppImage and CLI archives, exercises the small shared-memory failure path and starts the installed DEB in a clean Debian container. These jobs skip CTest because many decoder tests exceed their timeouts under emulation.
 
 The **Build Linux** workflow supports three `armhf_tests` profiles. The default `skip` keeps package checks. `standard` excludes the `runtime` and `decode-thread-long` labels. `all` runs every enabled test registered in the build. Both test profiles run before packaging and can hit the job limit. Use `build_packages=false` with either profile to run tests alone. **Build Selected Artifacts** defaults to package checks for ARMHF. Clear `armhf_package_smoke_only` to add the standard tests.
 
@@ -387,9 +387,25 @@ ctest -j2 --output-on-failure
 
 The last command runs all enabled tests in that build. To include opt-in timing or GUI smoke tests, configure with `-DWSJT_ENABLE_STREAM_TIMING_TESTS=ON` or `-DWSJT_ENABLE_GUI_SMOKE_TESTS=ON` and rebuild.
 
+### Diagnosing GUI tests
+
+Run GUI cases through CTest so the launcher owns the application, its workers and their temporary files. For example, `ctest -R '^test_wsjtx_run_lifecycle$' --output-on-failure` checks rejection while an instance lock is held, then runs two copies with the same rig name. Manual `--test-mode` profiles remain persistent.
+
+Set `WSJT_TEST_BASE` to an existing short, writable directory to prefer it over the system temporary directory and the test working directory. Each invocation creates a fresh subdirectory. On failure, report the CTest name, run ID, role, last phase and lock length. A scenario can pass before the application saves its settings and exits. Check the launcher's final status and any cleanup errors. Review raw logs for private paths before sharing them.
+
+To investigate the Windows INI lock boundary, run these optional diagnostics from a UCRT64 build directory with developer tests enabled and a short temporary path.
+
+```bash
+cmake --build . --target settings_path_probe settings_path_probe_aware
+./settings_path_probe.exe
+./settings_path_probe_aware.exe
+```
+
+The probes use the same compiled code. Only the second opts into long paths. Each tests shallow and deep directories at lock path lengths of 259 through 262 UTF-16 units, excluding the terminator. A nonzero result can indicate a retained lock even when the first write reached disk. Compare `self`, `reacquired` and the last sync reached. Record the existing Windows long-path policy with the results. Neither probe changes the policy or the application manifest.
+
 ### Test Failure Policy
 
-Native builds run CTest after compilation. ARMHF uses the [validation profiles above](#armhf-validation). The streaming runtime tests carry the label `runtime` (`tests/unit/streaming/CMakeLists.txt`). A routine pull-request run and a push to `develop` leave them out of their Linux x86_64 leg with `ctest -LE '^runtime$'`, so a beta cut also requires a pass of Nightly Tests (below). Except for the optional native Linux package validation profile above, the other native platforms run them, and so does Linux x86_64 on pushes to `release/**`, in Nightly Tests, in full-ci and dispatched runs, and in a PR to or from a `release/` branch. Among them, the decode-thread rows that took 30 s or more on some platform when labelled also carry the label `decode-thread-long`. macOS Intel always leaves them out with `ctest -LE decode-thread-long`. So does every leg in a release candidate build and a tag build, whose tree has passed them in the Linux x86_64 push CI of its `release/` branch. Everywhere else they run: Linux x86_64 in every run that runs the runtime tests, including the nightly and a `release/` branch's push CI; aarch64 and macOS arm64 in full-ci, dispatched and Refresh Build Caches runs; and Windows, which registers only the inline ones. The policy is **hard-fail everywhere**:
+Native builds run CTest after compilation. ARMHF uses the [validation profiles above](#armhf-validation). The streaming runtime tests carry the label `runtime` (`tests/unit/streaming/CMakeLists.txt`). A routine pull-request run and a push to `develop` leave them out of their Linux x86_64 leg with `ctest -LE '^runtime$'`, so a beta cut also requires a pass of Nightly Tests (below). Except for the optional native Linux package validation profile above, the other native platforms run them, and so does Linux x86_64 on pushes to `release/**`, in Nightly Tests, in full-ci and dispatched runs, and in a PR to or from a `release/` branch. Among them, the decode-thread rows that took 30 s or more on some platform when labelled also carry the label `decode-thread-long`. macOS Intel always leaves them out with `ctest -LE decode-thread-long`. So does every leg in a release candidate build and a tag build, whose tree has passed them in the Linux x86_64 push CI of its `release/` branch. Everywhere else they run: Linux x86_64 in every run that runs the runtime tests, including the nightly and a `release/` branch's push CI; aarch64 in full-ci, dispatched and Refresh Build Caches runs; macOS arm64 in full-ci and dispatched runs; and Windows, which registers only the inline ones. The policy is **hard-fail everywhere**:
 
 - Any test failure fails the platform's build job
 - A failed build job fails the entire CI run (red X on the PR or push)
@@ -451,6 +467,16 @@ Do not put an RC or GA tag on a `DEVEL` commit. The helper rejects disagreement 
 #### 2. Create the internal candidate
 
 Prepare and commit the [Linux image selection](DEPLOYMENT_PLAYBOOK.md#prepared-linux-release-images) first. A line frozen from its beta phase carries the scheduler's selection, which the freeze commit's review covers ([pause and freeze](DEPLOYMENT_PLAYBOOK.md#pause-and-freeze)); prepare a new one only when Prepare Release Candidate reports a stale recipe. Candidate and public builds use those same dependency digests. Native builds report [cache readiness](DEPLOYMENT_PLAYBOOK.md#cache-readiness).
+
+To check packaging before creating a tag, run **Rehearse Release** in `wsjtx-internal`. Select the matching `release/X.Y` branch and enter the version without the leading `v` and the branch tip's full SHA. This example uses the current `release/3.3` tip for `3.3.0-rc1`.
+
+```sh
+git fetch origin release/3.3
+gh workflow run rehearse-release.yml --ref release/3.3 \
+  -f version=3.3.0-rc1 -f expected_sha="$(git rev-parse origin/release/3.3)"
+```
+
+The rehearsal runs the candidate builds and package checks against the committed Linux image selection. Inspect the individual platform artifacts on the Actions run. A rehearsal creates no tag and cannot be promoted.
 
 Run Prepare Release Candidate from `release/3.3` at the intended SHA. Validate the version and full SHA, then use `operation=create`. This creates `build/v3.3.0-rc1` and the internal validation artifacts; it does not publish them.
 

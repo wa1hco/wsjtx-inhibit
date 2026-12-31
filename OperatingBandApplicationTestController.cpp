@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "OperatingBandApplicationTestController.hpp"
+#include "GuiTestTrace.hpp"
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdlib>
 #include <iostream>
+#include <iterator>
 #include <memory>
 
 #include <QAction>
@@ -23,17 +26,21 @@
 #include <QMouseEvent>
 #include <QProcess>
 #include <QPushButton>
+#include <QRadioButton>
 #include <QScopedValueRollback>
 #include <QProcessEnvironment>
 #include <QSet>
 #include <QSettings>
 #include <QSignalBlocker>
+#include <QSlider>
+#include <QSplitter>
 #include <QSpinBox>
 #include <QStatusBar>
 #include <QThread>
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <QTemporaryDir>
+#include <QToolButton>
 #include <QVector>
 #include <QWheelEvent>
 
@@ -44,7 +51,9 @@
 #include "DecodeRuleSettings.hpp"
 #include "DecoderBackend.hpp"
 #include "DecodedMessageReaction.hpp"
+#include "DockWidget.h"
 #include "Modulator/Modulator.hpp"
+#include "Transceiver/TransceiverFactory.hpp"
 #include "commons.h"
 #include "models/Bands.hpp"
 #include "models/FrequencyList.hpp"
@@ -52,7 +61,12 @@
 #include "ui_mainwindow.h"
 #include "widgets/CallRosterWidget.hpp"
 #include "widgets/Theme.hpp"
+#include "DockManager.h"
+#include "DockWidget.h"
+#include "DockAreaWidget.h"
+#include "widgets/DockWorkspace.hpp"
 #include "widgets/activeStations.h"
+#include "widgets/astro.h"
 #include "widgets/echograph.h"
 #include "widgets/fastgraph.h"
 #include "widgets/mainwindow.h"
@@ -73,6 +87,13 @@ namespace
 {
   using Frequency = Radio::Frequency;
   using Frequencies = FrequencyList_v2_101;
+
+  // Split = Rig needs rigctld to tell the VFOs apart: without --vfo it answers for VFO A when asked
+  // about VFO B. Its commands then name the VFO.
+  bool offsetSplitRig ()
+  {
+    return qEnvironmentVariableIntValue ("WSJT_OPERATING_BAND_OFFSET_SPLIT") == TransceiverFactory::split_mode_rig;
+  }
 
   // A real Hamlib rigctld serving its dummy radio over the network, so the
   // application sees a non-dummy backend: "Monitor returns to last used
@@ -99,7 +120,9 @@ namespace
         if (!probe.listen (QHostAddress::LocalHost, 0)) return {};
         port = probe.serverPort ();
       }
-      process.start (executable, {"-m", "1", "-T", "127.0.0.1", "-t", QString::number (port)});
+      QStringList arguments {"-m", "1", "-T", "127.0.0.1", "-t", QString::number (port)};
+      if (offsetSplitRig ()) arguments << "--vfo";
+      process.start (executable, arguments);
       if (!process.waitForStarted (5000)) return {};
       for (int i = 0; i < 50; ++i)
         {
@@ -136,7 +159,7 @@ namespace
         command.remove (0, 1);
       if (command != "F" && command != "\\set_freq" && command != "I" && command != "\\set_split_freq")
         return false;
-      return !words.isEmpty () && words.first ().toDouble () > limit_hz;
+      return !words.isEmpty () && words.last ().toDouble () > limit_hz;
     }
 
     // Returns host:port to give the application.
@@ -279,6 +302,14 @@ namespace
   };
 }
 
+void OperatingBandApplicationTestController::stopFixtures ()
+{
+  auto& server = refusingProxy ().server;
+  server.close ();
+  qDeleteAll (server.findChildren<QTcpSocket *> (QString {}, Qt::FindDirectChildrenOnly));
+  rigctld ().stop ();
+}
+
 QString OperatingBandApplicationTestController::prepareSettings (QSettings * settings)
 {
   auto const error = BestSPApplicationTestController::prepareSettings (settings);
@@ -292,6 +323,9 @@ QString OperatingBandApplicationTestController::prepareSettings (QSettings * set
       settings->setValue ("Common/EchoFixedTone", false);
       settings->setValue ("Common/EchoMessageRB", true);
       settings->setValue ("Common/EchoToneSpacing", 10);
+    }
+  if (qEnvironmentVariableIsSet ("WSJT_ECHO_TUNE_TEST") || qEnvironmentVariableIsSet ("WSJT_ECHO_MEASUREMENT_TEST"))
+    {
       settings->setValue ("Common/TxFreq", 1500);
       settings->setValue ("Configuration/TxDelay", 0.);
     }
@@ -302,11 +336,30 @@ QString OperatingBandApplicationTestController::prepareSettings (QSettings * set
       settings->setValue ("Common/RxFreq", qso_offset);
       settings->setValue ("Common/TxFreq", qso_offset);
       settings->setValue ("Common/FST4W_RxFreq", fst4w_center);
+      settings->setValue ("Common/FST4W_FTol", 5);
+      settings->setValue ("Configuration/SingleDecode", false);
       settings->setValue ("RxFreq_old", qso_offset);
       settings->setValue ("TxFreq_old", qso_offset);
     }
   settings->setValue ("Common/DialFreq", QVariant::fromValue<Frequency> (
     echo_startup ? saved_echo_dial : 14074000));
+  if (qEnvironmentVariableIsSet ("WSJT_OPERATING_BAND_DOPPLER"))
+    {
+      auto const address = rigctld ().start (qEnvironmentVariable ("WSJT_RIGCTLD_EXECUTABLE"));
+      if (address.isEmpty ()) return "Cannot start rigctld for Doppler tracking.";
+      settings->setValue ("Configuration/Rig", "Hamlib NET rigctl");
+      settings->setValue ("Configuration/CATNetworkPort", address);
+      settings->setValue ("Configuration/MonitorOFF", false);
+      settings->setValue ("Configuration/MonitorLastUsed", true);
+      auto const split = qEnvironmentVariable ("WSJT_OPERATING_BAND_DOPPLER") == "no-split"
+        ? TransceiverFactory::split_mode_none : TransceiverFactory::split_mode_rig;
+      settings->setValue ("Configuration/SplitMode", QVariant::fromValue (split));
+      settings->setValue ("Common/Mode", "Q65");
+      settings->setValue ("Common/DialFreq", QVariant::fromValue (saved_echo_dial));
+      settings->setValue ("MainWindow/AstroDisplayed", false);
+      settings->setValue ("Astro/DopplerTracking", true);
+      settings->setValue ("Astro/DopplerMethod", 2);
+    }
   if (echo_startup)
     {
       auto frequencies = Frequencies::default_items ();
@@ -373,6 +426,16 @@ QString OperatingBandApplicationTestController::prepareSettings (QSettings * set
         }
       if (!rigctl.isEmpty ())
         {
+          if (qEnvironmentVariableIsSet ("WSJT_OPERATING_BAND_OFFSET_CHANGE"))
+            {
+              // The application's radio refuses frequencies above 200 MHz; the test asks rigctld directly.
+              rigctl = refusingProxy ().start (rigctl.section (':', 1).toUShort ());
+              if (rigctl.isEmpty ()) return "Cannot start the refusing proxy.";
+              // PTT by CAT: with VOX nothing could key the radio and the test would prove nothing.
+              settings->setValue ("Configuration/PTTMethod", QVariant::fromValue (TransceiverFactory::PTT_method_CAT));
+              settings->setValue ("Configuration/SplitMode", QVariant::fromValue (
+                TransceiverFactory::SplitMode (qEnvironmentVariableIntValue ("WSJT_OPERATING_BAND_OFFSET_SPLIT"))));
+            }
           settings->setValue ("Configuration/Rig", "Hamlib NET rigctl");
           settings->setValue ("Configuration/CATNetworkPort", rigctl);
         }
@@ -384,7 +447,11 @@ QString OperatingBandApplicationTestController::prepareSettings (QSettings * set
   settings->setValue ("Configuration/pwrBandTuneMemory", true);
   settings->setValue ("Common/pwrBandTxMemory", QHash<QString, QVariant> {{"20m", 17}, {"40m", 93}});
   settings->setValue ("Common/pwrBandTuneMemory", QHash<QString, QVariant> {{"20m", 27}, {"40m", 103}});
+  GuiTestTrace::phase ("seed.sync");
   settings->sync ();
+  if (settings->status () != QSettings::NoError || QFileInfo::exists (settings->fileName () + ".lock"))
+    return "Cannot synchronize the isolated settings.";
+  GuiTestTrace::phase ("seed.synced");
   {
     auto profile = DecodeRules::load_decode_rule_profile (*settings);
     DecodeRules::Expression callPredicate;
@@ -404,7 +471,11 @@ QString OperatingBandApplicationTestController::prepareSettings (QSettings * set
     if (!DecodeRules::save_decode_rule_profile (*settings, profile.custom.rules, profile.builtins))
       return "Could not save custom Hide from Band Activity decode rule fixture.";
   }
+  GuiTestTrace::phase ("seed.sync");
   settings->sync ();
+  if (settings->status () != QSettings::NoError || QFileInfo::exists (settings->fileName () + ".lock"))
+    return "Cannot synchronize the isolated settings.";
+  GuiTestTrace::phase ("seed.synced");
   return {};
 }
 
@@ -451,6 +522,7 @@ OperatingBandApplicationTestController::OperatingBandApplicationTestController (
 
 void OperatingBandApplicationTestController::begin ()
 {
+  GuiTestTrace::phase ("controller.begin");
   window_->m_guiTimer.stop ();
   if (transverter_startup_)
     {
@@ -465,8 +537,8 @@ void OperatingBandApplicationTestController::begin ()
     {
       scenario_ = "unavailable saved mode at startup";
       if (!require (window_->m_mode == "FT8" && window_->ui->actionFT8->isChecked ()
-                    && !window_->m_wideGraph->isHidden () && window_->m_fastGraph->isHidden ()
-                    && window_->m_echoGraph->isHidden (),
+                    && !DockWorkspace::isHidden (window_->m_wideGraphDock) && DockWorkspace::isHidden (window_->m_fastGraphDock)
+                    && DockWorkspace::isHidden (window_->m_echoGraphDock),
                     "Unavailable saved mode did not start in FT8 with Wide Graph.")) return;
     }
   timeout_.start ();
@@ -545,7 +617,7 @@ void OperatingBandApplicationTestController::finishTransverterStartup ()
         QTcpSocket socket;
         socket.connectToHost (QHostAddress::LocalHost, rigctl.section (':', 1).toUShort ());
         if (!socket.waitForConnected (1000)) {std::cerr << "radio query: no connection to [" << rigctl.toStdString () << "]: " << socket.errorString ().toStdString () << "\n"; return 0;}
-        socket.write ("f\n");
+        socket.write (offsetSplitRig () ? "f VFOA\n" : "f\n");
         socket.flush ();
         if (!socket.waitForReadyRead (2000)) {std::cerr << "radio query: no answer\n"; return 0;}
         auto const line = socket.readLine ().trimmed ();
@@ -553,12 +625,13 @@ void OperatingBandApplicationTestController::finishTransverterStartup ()
         return line.toULongLong ();
       };
       auto const command_before = radio_frequency ();
+      StationList const stations_before {window_->m_config.bands (), window_->m_config.stations ()->station_list ()};
       window_->m_config.stations ()->station_list (
         {{QStringLiteral ("3cm"), transverter_offset + 100000, {}}});
       // Control: without the reapply this scenario must fail, or it proves nothing.
       bool sent {false};
       if (!qEnvironmentVariableIsSet ("WSJT_OPERATING_BAND_OFFSET_NO_REAPPLY"))
-        sent = window_->reapplyDialAfterStationOffsetChange (dial, transverter_offset);
+        sent = window_->reapplyDialAfterStationOffsetChange (stations_before);
       std::cerr << "Reapply sent=" << sent << " online=" << window_->m_config.is_transceiver_online () << " mode=" << window_->m_mode.toStdString () << "\n";
       QEventLoop wait;
       QTimer poll;
@@ -575,6 +648,7 @@ void OperatingBandApplicationTestController::finishTransverterStartup ()
       });
       poll.start (100);
       wait.exec ();
+      poll.stop ();
       auto const after = window_->m_operatingFrequency.snapshot ();
       auto const command_after = radio_frequency ();
       // The radio's frequency for this dial must have moved by the offset change.
@@ -584,6 +658,10 @@ void OperatingBandApplicationTestController::finishTransverterStartup ()
                 << " expected=" << dial << " pendingRx=" << after.pendingRx
                 << " recoveryRequired=" << after.recoveryRequired << "\n";
       followed = followed && moved;
+      bool const checked = !followed || window_->m_mode != "FT8" || refusedStationOffset ();
+      // Before the radio goes away, so that closing the rig at exit finds nothing to wait for.
+      stopFixtures ();
+      if (!checked) return;
       finish (followed, followed
               ? "After a station offset change the dial stayed and the radio moved by the difference."
               : "After a station offset change the radio did not follow: the dial and the radio disagree.");
@@ -592,6 +670,231 @@ void OperatingBandApplicationTestController::finishTransverterStartup ()
   finish (kept, kept
           ? "The saved transverter dial survived startup."
           : "The saved transverter dial did not survive startup: the radio's IF replaced it.");
+}
+
+// The operator enters a station offset that puts the radio on a frequency it refuses. The dial is
+// unchanged, so there is no dial to go back to.
+bool OperatingBandApplicationTestController::refusedStationOffset ()
+{
+  scenario_ = "refused station offset";
+  auto& config = window_->m_config;
+  auto * ui = window_->ui.data ();
+  auto const dial = window_->m_operatingFrequency.rx ();
+  auto const good = config.stations ()->offset (dial);
+  auto const bad = good + 60000000;
+  auto const setOffset = [&] (Radio::FrequencyDelta offset) {
+    StationList const before {config.bands (), config.stations ()->station_list ()};
+    config.stations ()->station_list ({{QStringLiteral ("3cm"), offset, {}}});
+    return window_->reapplyDialAfterStationOffsetChange (before);
+  };
+  // One connection for all questions: opening one per question can stall the simulated radio.
+  QTcpSocket socket;
+  auto const ask = [&socket] (QByteArray question) {
+    if (socket.state () != QAbstractSocket::ConnectedState)
+      {
+        socket.abort ();
+        socket.connectToHost (QHostAddress::LocalHost, qEnvironmentVariable ("WSJT_OPERATING_BAND_RIGCTL").section (':', 1).toUShort ());
+        if (!socket.waitForConnected (1000)) return QByteArray {};
+      }
+    socket.readAll ();
+    if (offsetSplitRig ()) question.insert (1, " VFOA");
+    socket.write (question);
+    return socket.waitForReadyRead (2000) ? socket.readLine ().trimmed () : QByteArray {};
+  };
+  auto const radioFor = [&] (Radio::FrequencyDelta offset) {return QByteArray::number (static_cast<qulonglong> (dial + offset));};
+  auto const released = [&] {return !config.tx_start_held () && config.radio_mode_ready ();};
+  // Keys the radio and asks it where it transmits.
+  auto const keysOn = [&] (Radio::FrequencyDelta offset) {
+    bool const split = config.split_mode () && window_->m_monitoring; // Monitor off leaves split
+    config.transceiver_ptt (true);
+    if (!waitUntil ([&] {return ask ("t\n") == "1";}, "The radio was not keyed.")) return false;
+    auto const on = ask (offsetSplitRig () && split ? "i\n" : "f\n");
+    config.transceiver_ptt (false);
+    if (!waitUntil ([&] {return ask ("t\n") == "0" && !window_->m_rigState.ptt () && ask ("f\n") == radioFor (offset);},
+                    "The radio did not go back to receive.")) return false;
+    auto const tx = split ? window_->m_operatingFrequency.tx () : dial;
+    std::cerr << "Keyed on " << on.toStdString () << ", offset " << offset << "\n";
+    return require (on == QByteArray::number (static_cast<qulonglong> (tx + offset)) && split == (tx != dial),
+                    "The radio transmitted on a frequency from before the offset change.");
+  };
+
+  // Stopped so that no period can start between Enable Tx and the refusal.
+  window_->m_guiTimer.stop ();
+  // A transmit dial of its own: rigctld answers for VFO A when asked about VFO B, so Hamlib would
+  // take an equal one as already set.
+  ui->TxFreqSpinBox->setValue (700);
+  if (!keysOn (good)) return false;
+  if (!require (window_->setAutoTxEnabled (true, MainWindow::TxControlOrigin::Local) && window_->m_auto,
+                "Enable Tx did not switch on.")) return false;
+  if (!require (setOffset (bad), "The new offset was not sent.")) return false;
+  if (!waitUntil ([&] {return config.refused_rx_frequency () == dial + bad;},
+                  "The refusal was not noticed.")) return false;
+  if (!require (config.is_transceiver_online () && !window_->m_operatingFrequency.recoveryRequired ()
+                && window_->m_operatingFrequency.rx () == dial,
+                "The refusal closed rig control or moved the dial.")) return false;
+  if (!require (window_->statusBar ()->currentMessage ().contains ("Tx is held")
+                && window_->statusBar ()->currentMessage ().contains (
+                     Radio::frequency_MHz_string (dial + bad, 6) + " MHz (" + Radio::frequency_MHz_string (dial, 6) + " MHz on the dial)")
+                && window_->tx_status_label.text ().contains ("Tx is held"),
+                "The operator was not told.")) return false;
+  if (!require (!window_->m_auto && !ui->autoButton->isChecked (), "Enable Tx stayed on.")) return false;
+
+  ui->tuneButton->click ();
+  bool const tuning = window_->m_tune || ui->tuneButton->isChecked ();
+  bool const enabled = window_->setAutoTxEnabled (true, MainWindow::TxControlOrigin::Local);
+  config.transceiver_ptt (true);
+  window_->statusBar ()->clearMessage ();
+  auto const refusals = refusingProxy ().refused;
+  if (!waitUntil ([&] {return refusingProxy ().refused >= refusals + 2;},
+                  "The request was not retried.")) return false;
+  if (!require (!tuning && !enabled, "Tune or Enable Tx started while Tx was held.")) return false;
+  if (!require (ask ("t\n") == "0", "The radio was keyed.")) return false;
+  if (!require (window_->statusBar ()->currentMessage ().isEmpty (), "A retry was reported again.")) return false;
+  // A Doppler correction changes the refused frequency, which is not another refusal to report.
+  window_->m_operatingFrequency.setDesiredCorrection (10, 0);
+  if (!waitUntil ([&] {
+        if (config.refused_rx_frequency () != dial + bad + 10) window_->reapplyCurrentRigFrequencyCorrection ();
+        return config.refused_rx_frequency () == dial + bad + 10;
+      }, "The corrected frequency was not refused.")) return false;
+  window_->m_operatingFrequency.setDesiredCorrection (0, 0);
+  if (!require (window_->statusBar ()->currentMessage ().isEmpty (), "A new correction was reported again.")) return false;
+  // A dial step is tried, and refused, rather than left waiting behind the retries: at once between
+  // two retries, otherwise when the one on its way is refused.
+  auto const stepRefused = [&] {
+    if (!waitUntil ([&] {return window_->statusBar ()->currentMessage ().contains (Radio::frequency_MHz_string (dial + 1000, 6));},
+                    "The dial step was not tried.")) return false;
+    if (!waitUntil ([&] {return window_->m_operatingFrequency.rx () == dial && config.refused_rx_frequency () == dial + bad;},
+                    "The dial did not go back after a refused step.")) return false;
+    window_->statusBar ()->clearMessage ();
+    return true;
+  };
+  if (!waitUntil ([&] {return !window_->m_operatingFrequency.snapshot ().pendingRx;}, "The retry stayed pending.")) return false;
+  window_->stepDial (1000, MainWindow::FrequencyChangeIntent::NominalRequest);
+  if (!require (window_->m_operatingFrequency.rx () == dial + 1000, "The dial step waited for a retry.")) return false;
+  if (!stepRefused ()) return false;
+  bool stepped {false};
+  auto const step = connect (&config, &Configuration::frequency_result, this, [&] (RigFrequency::Result const& result) {
+    if (stepped || result.outcome != RigFrequency::Outcome::Pending || result.request.path != RigFrequency::Path::Rx) return;
+    stepped = true;
+    window_->stepDial (1000, MainWindow::FrequencyChangeIntent::NominalRequest);
+  });
+  bool const tried = waitUntil ([&] {return stepped;}, "The request was not retried.") && stepRefused ();
+  disconnect (step);
+  if (!tried) return false;
+
+  // Corrected at the worst moment: while a retry is on its way, so that it cannot be sent yet.
+  bool corrected {false};
+  bool sent_at_once {false};
+  auto const in_flight = connect (&config, &Configuration::frequency_result, this, [&] (RigFrequency::Result const& result) {
+    if (corrected || result.outcome != RigFrequency::Outcome::Pending || result.request.path != RigFrequency::Path::Rx) return;
+    corrected = true;
+    sent_at_once = setOffset (good);
+  });
+  bool const recovered = waitUntil ([&] {return corrected && released ();}, "Tx stayed held after the offset was corrected.");
+  disconnect (in_flight);
+  if (!recovered) return false;
+  if (!require (!sent_at_once, "The offset was not corrected during a retry.")) return false;
+  if (!require (!window_->m_auto && window_->m_operatingFrequency.rx () == dial
+                && !window_->statusBar ()->currentMessage ().contains ("Tx is held"),
+                "Enable Tx came back by itself, the dial moved or the good frequency was reported as refused.")) return false;
+
+  // The radio is tuned while Settings is open, before the offset is changed there.
+  scenario_ = "station offset after the radio was tuned";
+  auto const tuned = dial + 1000;
+  StationList const before {config.bands (), config.stations ()->station_list ()};
+  ask ("F " + QByteArray::number (static_cast<qulonglong> (tuned + good)) + '\n');
+  if (!waitUntil ([&] {return window_->m_operatingFrequency.rx () == tuned;}, "The dial did not follow the radio.")) return false;
+  config.stations ()->station_list ({{QStringLiteral ("3cm"), good + 50000, {}}});
+  if (!require (window_->reapplyDialAfterStationOffsetChange (before) && config.tx_start_held (),
+                "The new offset was not sent or Tx not held.")) return false;
+  if (!waitUntil ([&] {return released () && ask ("f\n") == radioFor (good + 51000);},
+                  "The radio did not follow the new offset on the tuned dial.")) return false;
+  if (!require (window_->requestBandChange (dial, MainWindow::FrequencyRequestOrigin::User), "The dial was not changed back.")) return false;
+  if (!waitUntil ([&] {return released () && ask ("f\n") == radioFor (good + 50000);}, "The radio did not come back.")) return false;
+  setOffset (good);
+  if (!waitUntil ([&] {return released () && ask ("f\n") == radioFor (good);}, "The offset was not put back.")) return false;
+  if (!keysOn (good)) return false;
+
+  // Without Monitor the radio is left alone, and not keyed, until the operator asks for it.
+  scenario_ = "station offset without Monitor";
+  ui->monitorButton->click ();
+  if (!require (!window_->m_monitoring && !setOffset (good + 50000), "An offset was sent without Monitor.")) return false;
+  config.transceiver_ptt (true);
+  if (!require (config.tx_start_held () && ask ("t\n") == "0" && ask ("f\n") == radioFor (good),
+                "Tx was not held, or the radio moved.")) return false;
+  ui->tuneButton->click ();
+  if (!require (!window_->m_tune && !ui->tuneButton->isChecked (), "Tune started before the radio had moved.")) return false;
+  if (!waitUntil (released, "Tune did not send the new offset.")) return false;
+  if (!keysOn (good + 50000)) return false;
+  if (!require (!setOffset (bad) && !window_->setAutoTxEnabled (true, MainWindow::TxControlOrigin::Local),
+                "Enable Tx started before the radio had moved.")) return false;
+  if (!waitUntil ([&] {return config.refused_rx_frequency () == dial + bad;}, "Enable Tx did not send the new offset.")) return false;
+  setOffset (good + 50000);
+  if (!waitUntil (released, "Without Monitor a corrected offset did not end the hold.")) return false;
+
+  // So does another band, although without Monitor the dial alone is not sent.
+  setOffset (bad);
+  window_->setAutoTxEnabled (true, MainWindow::TxControlOrigin::Local);
+  if (!waitUntil ([&] {return config.refused_rx_frequency () == dial + bad;}, "Enable Tx did not send the refused offset.")) return false;
+  if (!require (window_->requestNominalFrequencyChange (144174000, MainWindow::FrequencyRequestOrigin::User),
+                "The dial was not changed.")) return false;
+  window_->m_guiTimer.start ();
+  if (!waitUntil ([&] {return released () && ask ("f\n") == "144174000";}, "Another band did not end the hold.")) return false;
+  window_->m_guiTimer.stop ();
+  config.stations ()->station_list ({{QStringLiteral ("3cm"), good + 50000, {}}});
+  if (!require (window_->requestBandChange (dial, MainWindow::FrequencyRequestOrigin::User), "The dial was not changed back.")) return false;
+  if (!waitUntil ([&] {return released () && ask ("f\n") == radioFor (good + 50000);}, "The radio did not come back.")) return false;
+
+  // The rig is closed and opened again, and the radio is still on the frequency of the old offset.
+  window_->setMonitorEnabled (false);
+  setOffset (good);
+  config.transceiver_offline ();
+  window_->on_readFreq_clicked ();
+  if (!require (config.tx_start_held (), "Closing the rig ended the hold.")) return false;
+  if (!waitUntil ([&] {return config.is_transceiver_online () && !window_->m_operatingFrequency.recoveryRequired ();}, "The rig did not open again.")) return false;
+  config.transceiver_ptt (true);
+  if (!require (ask ("t\n") == "0" && ask ("f\n") == radioFor (good + 50000), "The radio was keyed or moved after the rig was opened again.")) return false;
+  ui->tuneButton->click ();
+  if (!waitUntil (released, "Tune did not send the new offset after the rig was opened again.")) return false;
+  if (!keysOn (good)) return false;
+  setOffset (good + 50000);
+  if (!require (!setOffset (good), "An offset was sent without Monitor.")) return false;
+  ui->monitorButton->click ();
+  window_->m_guiTimer.start ();
+  if (!waitUntil (released, "Monitor did not send the new offset.")) return false;
+  window_->m_guiTimer.stop ();
+  if (!keysOn (good)) return false;
+
+  // After a refused band the dial goes back, which ends the hold.
+  scenario_ = "refused band";
+  // The refusal is over as soon as the dial is back, so it is listened for.
+  bool band_refused {false};
+  auto const refusal = connect (&config, &Configuration::frequency_result, this, [&] {
+    if (config.refused_rx_frequency () == 432065000) band_refused = true;
+  });
+  if (!require (window_->requestBandChange (432065000, MainWindow::FrequencyRequestOrigin::User),
+                "The band change was not requested.")) return false;
+  bool const noticed = waitUntil ([&] {return band_refused;}, "The refusal was not noticed.");
+  disconnect (refusal);
+  if (!noticed) return false;
+  if (!waitUntil ([&] {return !config.refused_rx_frequency ();}, "Tx stayed held after the dial went back.")) return false;
+  if (!require (window_->m_operatingFrequency.rx () == dial && config.radio_mode_ready ()
+                && !window_->statusBar ()->currentMessage ().contains ("Tx is held"),
+                "The dial did not go back, or Tx was reported as held.")) return false;
+
+  // Changed during a transmission: that one goes on, and the radio moves when it ends.
+  scenario_ = "station offset during a transmission";
+  config.transceiver_ptt (true);
+  if (!waitUntil ([&] {return window_->m_rigState.ptt ();}, "The radio was not keyed.")) return false;
+  auto const keyed_on = ask ("f\n");
+  if (!require (!setOffset (good + 50000) && ask ("f\n") == keyed_on, "The radio moved during a transmission.")) return false;
+  config.transceiver_ptt (false);
+  window_->m_guiTimer.start ();
+  if (!waitUntil (released, "The new offset was not sent after the transmission.")) return false;
+  window_->m_guiTimer.stop ();
+  if (!keysOn (good + 50000)) return false;
+  window_->m_guiTimer.start ();
+  return true;
 }
 
 void OperatingBandApplicationTestController::prepare ()
@@ -638,12 +941,24 @@ void OperatingBandApplicationTestController::prepare ()
         && final_state.rx == 144100000 && window_->m_rigState.frequency () == 144100000;
       // Drop the proxy's connections before the radio, so closing the rig at
       // exit finds nothing to wait for.
-      refusingProxy ().server.close ();
-      qDeleteAll (refusingProxy ().server.findChildren<QTcpSocket *> (QString {}, Qt::FindDirectChildrenOnly));
-      rigctld ().stop ();
+      stopFixtures ();
       finish (ok, ok ? "A saved dial outside the radio's range was not sent; the dial followed the radio "
                        "and a later request was accepted."
                      : "A saved dial outside the radio's range was sent or locked out later requests.");
+      return;
+    }
+  if (qEnvironmentVariableIsSet ("WSJT_OPERATING_BAND_DOPPLER"))
+    {
+      auto const state = window_->m_operatingFrequency.snapshot ();
+      if (!window_->m_monitoring || state.pendingRx || state.pendingTx
+          || state.rx != saved_echo_dial || window_->m_rigState.frequency () != saved_echo_dial)
+        {
+          retry_.start ();
+          return;
+        }
+      timeout_.stop ();
+      if (dopplerTracking ())
+        finish (true, "Doppler tracking followed the Moon with Astronomical Data closed.");
       return;
     }
   if (echo_no_restore_)
@@ -752,12 +1067,235 @@ void OperatingBandApplicationTestController::prepare ()
       return;
     }
   timeout_.stop ();
+  if (qEnvironmentVariableIsSet ("WSJT_ECHO_MEASUREMENT_TEST"))
+    {
+      if (echoMeasurements ()) finish (true, "Echo reported the last return and started a fresh monitor average.");
+      return;
+    }
   if (qEnvironmentVariableIsSet ("WSJT_ECHO_TUNE_TEST"))
     {
-      if (echoTune ()) finish (true, "Tune stayed independent of the Echo waveform.");
+      if (echoTune () && tuneAndSettings ())
+        finish (true, "Tune stayed independent of the Echo waveform and stopped with the rig.");
+      return;
+    }
+  if (qEnvironmentVariableIsSet ("WSJT_SPECTRUM_GRAPHS_TEST"))
+    {
+      if (spectrumGraphs ()) finish (true, "Spectrum graphs followed mode changes.");
       return;
     }
   if (run ()) finish (true, "All operating-band application scenarios passed.");
+}
+
+bool OperatingBandApplicationTestController::dopplerTracking ()
+{
+  scenario_ = "Doppler tracking with Astronomical Data hidden";
+  auto * view = window_->ui->actionAstronomical_data;
+  auto * status = window_->findChild<QToolButton *> ("dopplerStatus");
+  auto * stop = window_->findChild<QAction *> ("stopDopplerTracking");
+  auto const& frequency = window_->m_operatingFrequency;
+  auto const& astro = window_->m_astroController;
+  auto const settled = [&] {
+    auto const state = frequency.snapshot ();
+    return state.rx == saved_echo_dial && !state.pendingRx && !state.pendingTx
+      && window_->m_rigState.frequency () == state.correctedRx;
+  };
+  window_->m_networkTxTestUtc = QDateTime::fromString ("2026-11-27T12:30:00Z", Qt::ISODate);
+  window_->astroUpdate ();
+  if (!require (status && status->menu () && stop && status->menu ()->actions ().contains (view)
+                && status->menu ()->actions ().contains (stop) && status->isHidden ()
+                && !view->isChecked () && !astro.tracking_selected () && settled (),
+                "A saved tracking preference with the window closed must start disarmed.")) return false;
+  view->trigger ();
+  auto * dock = window_->m_astroDock;
+  auto * panel = window_->m_astroWidget.data ();
+  auto * tracking = panel ? panel->findChild<QCheckBox *> ("cbDopplerTracking") : nullptr;
+  if (!require (dock && tracking && view->isChecked () && !dock->isClosed () && panel->isVisible (),
+                "View did not open the Astronomical Data dock.")
+      || !require (!tracking->isChecked () && astro.DopplerMethod () == 2,
+                   "Opening the panel should retain CFOM without enabling it.")) return false;
+  auto const panelClosed = [&] {
+    return dock->isClosed () && !view->isChecked () && !panel->isVisible ();
+  };
+  tracking->click ();
+  window_->astroUpdate ();
+  bool const noSplit = qEnvironmentVariable ("WSJT_OPERATING_BAND_DOPPLER") == "no-split";
+  auto const rx = frequency.desiredRxCorrection ();
+  auto const tx = frequency.desiredTxCorrection ();
+  if (!noSplit)
+    {
+      if (!require (rx && tx && status->isVisible () && status->text () == "Doppler",
+                    "Missing active CFOM corrections or status.")
+          || !waitUntil (settled, "Radio did not apply the receive correction.")) return false;
+    }
+  dock->closeDockWidget ();
+  if (!require (panelClosed (), "Closing the Astro dock must hide the panel and uncheck Astronomical Data.")) return false;
+  if (noSplit)
+    {
+      if (!require (!window_->m_config.split_mode () && settled ()
+                    && !frequency.desiredRxCorrection () && !frequency.desiredTxCorrection ()
+                    && status->isVisible () && status->text () == "Doppler inactive"
+                    && status->accessibleDescription ().contains ("Split Operation")
+                    && stop->isEnabled () && astro.tracking_selected (),
+                    "Selected Doppler tracking must show as inactive without split.")) return false;
+      window_->m_astroController.set_shift_enabled (true);
+      window_->m_astroController.set_doppler_method (10);
+      if (!require (status->isVisible () && status->text () == "Tx shift inactive"
+                    && stop->text () == "Stop Tx shift" && stop->isEnabled (),
+                    "Selected Tx shift must show as inactive without split.")) return false;
+      stop->trigger ();
+      return require (status->isHidden () && !tracking->isChecked () && panelClosed (),
+                      "Stop must clear the selection with split disabled.");
+    }
+  if (!require (status->isVisible ()
+                && frequency.desiredRxCorrection () == rx && frequency.desiredTxCorrection () == tx
+                && settled (), "Closing the panel disturbed tracking.")) return false;
+  window_->m_networkTxTestUtc = window_->m_networkTxTestUtc.addSecs (3600);
+  window_->astroUpdate ();
+  if (!require (frequency.desiredRxCorrection () && frequency.desiredRxCorrection () != rx
+                && frequency.desiredTxCorrection () && frequency.desiredTxCorrection () != tx,
+                "Corrections did not advance with the panel closed.")
+      || !waitUntil (settled, "Radio did not follow the new correction.")) return false;
+  view->trigger ();
+  if (!require (view->isChecked () && !dock->isClosed () && panel->isVisible (),
+                "View did not reopen the Astronomical Data dock.")
+      || !require (tracking->isChecked () && settled (), "Reopening changed tracking.")) return false;
+  view->trigger ();
+  if (!require (panelClosed (), "View did not close the Astronomical Data dock.")
+      || !require (astro.doppler_tracking () && frequency.desiredRxCorrection () && settled (),
+                   "Hiding through View disturbed tracking.")) return false;
+  stop->trigger ();
+  if (!require (!tracking->isChecked () && status->isHidden () && panelClosed ()
+                && !frequency.desiredRxCorrection () && !frequency.desiredTxCorrection (),
+                "Stop did not clear tracking while hidden.")
+      || !waitUntil (settled, "Radio did not return to the nominal dial.")) return false;
+  view->trigger ();
+  tracking->click ();
+  view->trigger ();
+  window_->astroUpdate ();
+  if (!require (frequency.desiredRxCorrection () && frequency.desiredTxCorrection (),
+                "Re-enabling tracking while in Q65 did not restore correction.")
+      || !waitUntil (settled, "Re-enabled correction did not reach the rig.")) return false;
+  window_->ui->actionFT8->trigger ();
+  return require (window_->m_mode == "FT8" && !astro.tracking_selected () && status->isHidden ()
+                  && !frequency.desiredRxCorrection () && !frequency.desiredTxCorrection (),
+                  "Doppler tracking carried over into FT8.");
+}
+
+bool OperatingBandApplicationTestController::echoReady () const
+{
+  auto const state = window_->m_operatingFrequency.snapshot ();
+  return !state.pendingRx && !state.pendingTx && !window_->m_pendingModeRetune.pending ()
+    && !window_->m_modeEntries.active () && !window_->m_tune && !window_->m_transmitting
+    && !window_->m_rigState.ptt () && !window_->ptt0Timer.isActive ()
+    && !window_->ptt1Timer.isActive () && !window_->tuneButtonTimer.isActive ()
+    && !window_->m_modulator->isActive ();
+}
+
+bool OperatingBandApplicationTestController::tuneAndSettings ()
+{
+  auto& w = *window_;
+  auto * ui = w.ui.data ();
+  ui->actionFT8->trigger ();
+  QRadioButton * otherSplit = nullptr;
+  for (auto * widget : QApplication::allWidgets ())
+    if (auto * button = qobject_cast<QRadioButton *> (widget))
+      if ((button->objectName () == "split_none_radio_button"
+           || button->objectName () == "split_emulate_radio_button") && !button->isChecked ())
+        otherSplit = button;
+
+  scenario_ = "Rig settings during Tune";
+  if (!require (otherSplit, "Could not find the Split setting.")
+      || !waitUntil ([&] {return echoReady ();}, "Radio not ready.")) return false;
+  ui->tuneButton->click ();
+  w.guiUpdateAt (QDateTime::fromString ("2026-01-01T12:00:00Z", Qt::ISODate));
+  if (!waitUntil ([&] {return w.m_rigState.ptt () && w.m_modulator->isActive ();}, "No PTT or audio."))
+    return false;
+  // Opens the rig again if its settings differ, as OK in Settings does.
+  w.m_config.transceiver_online ();
+  if (!require (w.m_tune && ui->tuneButton->isChecked () && w.m_rigState.ptt (),
+                "Tune ended without a rig change.")) return false;
+  otherSplit->setChecked (true);
+  w.m_config.transceiver_online ();
+  if (!require (!w.m_tune && !ui->tuneButton->isChecked (), "Tune stayed on when the rig was reopened."))
+    return false;
+  return waitUntil ([&] {return w.m_rigState.online () && echoReady ();},
+                    "WSJT-X still showed a transmission after the rig was reopened.");
+}
+
+bool OperatingBandApplicationTestController::echoMeasurements ()
+{
+  scenario_ = "Echo returns and receive-only monitoring";
+  auto& w = *window_;
+  auto * ui = w.ui.data ();
+  auto const start = QDateTime::fromString ("2026-01-01T12:00:00Z", Qt::ISODate);
+  w.m_networkTxTestUtc = start;
+  ui->actionEcho->trigger ();
+  if (!waitUntil ([&] {return echoReady ();}, "Echo not ready.")) return false;
+  ui->rbFixedTone->click ();
+  ui->sbEchoAvg->setValue (10);
+  w.m_hisGrid = "JN68lm";
+  w.m_astroController.set_tracking_selected (false);
+  auto transmit = [&] (QDateTime const& when) {
+    w.guiUpdateAt (when.addSecs (-1));
+    w.guiUpdateAt (when);
+    if (!waitUntil ([&] {return w.m_rigState.ptt () && w.m_modulator->isActive ();},
+                    "Echo did not transmit.")) return false;
+    w.guiUpdateAt (when.addSecs (3));
+    return waitUntil ([&] {return echoReady () && w.m_monitoring;}, "Echo did not return to receive.");
+  };
+  auto measure = [&] (bool tone) {
+    w.astroUpdate ();
+    auto const hz = 1500 + int (w.m_fAudioShift);
+    for (int i = 0; i < 36000; ++i)
+      dec_data.d2[i] = tone ? static_cast<short> (8000 * std::sin (6.283185307179586 * hz * i / 12000.)) : 0;
+    w.beginDecoderInput ();
+    for (int i = 1; i <= 9; ++i) w.dataSink (i * 3456);
+  };
+
+  ui->autoButton->click ();
+  if (!transmit (start)) return false;
+  measure (true);
+  auto const silentSpectrum = [] {
+    return std::all_of (std::begin (echocom_.red), std::end (echocom_.red), [] (float value) {return value == 0;});
+  };
+  if (!require (echocom_.nsum == 1 && w.m_monitoring && w.m_auto && !silentSpectrum ()
+                && std::all_of (std::begin (echocom_.red), std::end (echocom_.red),
+                                [] (float value) {return std::isfinite (value);}),
+                "First return missing or invalid.")) return false;
+  if (!transmit (start.addSecs (6))) return false;
+  ui->autoButton->click ();
+  if (!require (!w.m_auto && w.m_monitoring, "Monitor stopped before the last return.")) return false;
+  auto const before = w.bandActivityDisplay ()->toPlainText ();
+  QFile log {w.m_config.writeable_data_dir ().filePath ("all_echo.txt")};
+  auto const offset = log.size ();
+  measure (true);
+  auto const line = w.bandActivityDisplay ()->toPlainText ().mid (before.size ()).trimmed ();
+  if (!require (!w.m_monitoring && echocom_.nsum == 2, "Last return lost the running average.")
+      || !require (!line.isEmpty () && !line.contains ('\n'), "Expected one final Echo line.")
+      || !require (log.open (QIODevice::ReadOnly | QIODevice::Text) && log.seek (offset)
+                   && log.readAll ().trimmed ().mid (7) == line.toUtf8 (), "Final Echo log entry disagrees with the display."))
+    return false;
+
+  ui->monitorButton->click ();
+  if (!waitUntil ([&] {return echoReady () && w.m_monitoring;}, "Monitor did not start.")) return false;
+  measure (false);
+  if (!require (echocom_.nsum == 1 && silentSpectrum (),
+                "Silent monitoring inherited the transmitted spectrum.")) return false;
+  measure (false);
+  if (!require (echocom_.nsum == 2, "Monitor did not accumulate consecutive measurements.")) return false;
+
+  ui->autoButton->click ();
+  measure (false);  // Monitor can deliver a period before the first transmit slot.
+  if (!transmit (start.addSecs (18))) return false;
+  measure (true);
+  ui->autoButton->click ();
+  if (!require (echocom_.nsum == 1, "First return inherited audio from before transmission.")
+      || !require (!w.m_auto && !w.m_monitoring,
+                "Disabling Tx after a completed return left another measurement pending.")) return false;
+  auto const completed = w.bandActivityDisplay ()->toPlainText ();
+  measure (false);
+  return require (echocom_.nsum == 1 && !silentSpectrum () && w.bandActivityDisplay ()->toPlainText () == completed,
+                  "Queued audio changed the completed return after Monitor stopped.");
 }
 
 bool OperatingBandApplicationTestController::echoTune ()
@@ -767,14 +1305,7 @@ bool OperatingBandApplicationTestController::echoTune ()
   auto const start = QDateTime::fromString ("2026-01-01T12:00:00Z", Qt::ISODate);
   if (!require (ui->rbEchoMessage->isChecked () && ui->leEchoMessage->text () == "K1ABC",
                 "The saved Echo message was not restored.")) return false;
-  auto ready = [&] {
-    auto const state = window_->m_operatingFrequency.snapshot ();
-    return !state.pendingRx && !state.pendingTx && !window_->m_pendingModeRetune.pending ()
-      && !window_->m_modeEntries.active () && !window_->m_tune && !window_->m_transmitting
-      && !window_->m_rigState.ptt () && !window_->ptt0Timer.isActive ()
-      && !window_->ptt1Timer.isActive () && !window_->tuneButtonTimer.isActive ()
-      && !modulator->isActive ();
-  };
+  auto ready = [&] {return echoReady ();};
   auto transmit = [&] (QString const& mode, QRadioButton * option, bool tune) {
     scenario_ = mode + (tune ? " Tune" : " TX") + " with Echo " + option->text ();
     if (!waitUntil (ready, "Radio not ready.")
@@ -840,9 +1371,78 @@ bool OperatingBandApplicationTestController::echoTune ()
   return true;
 }
 
+bool OperatingBandApplicationTestController::spectrumGraphs ()
+{
+  auto * wide = window_->m_wideGraphDock;
+  auto * fast = window_->m_fastGraphDock;
+  auto * echo = window_->m_echoGraphDock;
+  auto * ui = window_->ui.data ();
+  auto * manager = window_->m_dockWorkspace->manager ();
+  int wideHeight = 0;
+  auto check = [&] (QString const& mode, bool floating) {
+    scenario_ = mode + (floating ? " floating" : " docked");
+    if (!floating && mode == "FT8" && wideHeight
+        && !waitUntil ([&] {return wide->height () == wideHeight;}, "Wide Graph lost its splitter height.")) return false;
+    return require (window_->m_mode == mode && window_->m_fastGraph->isVisible () == (mode == "MSK144")
+                    && window_->m_wideGraph->isVisible () == (mode != "MSK144")
+                    && window_->m_echoGraph->isVisible () == (mode == "Echo"),
+                    "The visible graphs do not match the mode.")
+      && require (wide->isInFloatingContainer () == floating && fast->isInFloatingContainer () == floating
+                  && echo->isInFloatingContainer () == floating, "Graph placement changed.");
+  };
+  if (!check ("FT8", true)) return false;
+  for (bool floating : {true, false})
+    {
+      if (!floating)
+        {
+          window_->resize (1346, 1200);
+          ui->actionFast_Graph->trigger ();
+          ui->actionEcho_Graph->trigger ();
+          manager->addDockWidget (ads::TopDockWidgetArea, wide);
+          manager->addDockWidget (ads::TopDockWidgetArea, fast);
+          manager->addDockWidget (ads::BottomDockWidgetArea, echo);
+          ui->actionFT8->trigger ();
+          if (!check ("FT8", false)) return false;
+          auto * area = wide->dockAreaWidget ();
+          auto * splitter = qobject_cast<QSplitter *> (area->parentWidget ());
+          if (!require (splitter && splitter->indexOf (area) >= 0, "Missing Wide Graph splitter.")) return false;
+          auto sizes = splitter->sizes ();
+          sizes[splitter->indexOf (area)] = 285;
+          splitter->setSizes (sizes);
+          wideHeight = wide->height ();
+          if (!require (wideHeight > 0, "Wide Graph has no height.")) return false;
+        }
+      for (auto * action : {ui->actionMSK144, ui->actionFT8, ui->actionEcho, ui->actionFT8,
+                            ui->actionMSK144, ui->actionEcho, ui->actionFT8})
+        {
+          action->trigger ();
+          if (!check (action == ui->actionMSK144 ? "MSK144" : action == ui->actionEcho ? "Echo" : "FT8",
+                      floating)) return false;
+        }
+    }
+  auto * fastGain = fast->widget ()->findChild<QSlider *> ("gainSlider");
+  auto * echoGain = echo->widget ()->findChild<QSlider *> ("gainSlider");
+  if (!require (fastGain && echoGain, "Missing graph gain controls.")) return false;
+  fastGain->setValue (9);
+  echoGain->setValue (6);
+  if (!require (window_->flushSettingsForBackup ()
+                && window_->m_settings->value ("MainWindow/adsState").toByteArray () == manager->saveState (1)
+                && window_->m_settings->value ("FastGraph/PlotGain").toInt () == 9
+                && window_->m_settings->value ("EchoGraph/PlotGain").toInt () == 6,
+                "Settings backup omitted the graph layout or controls.")) return false;
+  ui->actionReset_Window_Layout->trigger ();
+  if (!check ("FT8", true)) return false;
+  ui->actionEcho->trigger ();
+  manager->addDockWidget (ads::BottomDockWidgetArea, echo);
+  echo->closeDockWidget ();
+  if (!require (!window_->m_echoGraph->isVisible (), "Closing Echo Graph left the plot visible.")) return false;
+  ui->actionReset_Window_Layout->trigger ();
+  return check ("Echo", true);
+}
+
 bool OperatingBandApplicationTestController::run ()
 {
-  return setFrequency (14074000) && callRosterReception ()
+  return setFrequency (14074000) && radioIqDial () && callRosterReception ()
     && filtering () && dialFrequencyControls () && queuedDialSteps ()
     && editorRequests () && rendering () && modeEntry () && mskModeExit ()
     && modalObservation () && transitions () && hopping () && reporting ()
@@ -862,7 +1462,9 @@ bool OperatingBandApplicationTestController::startupRxOffset ()
                 && (rx_offset_mode_ == "FST4W" || ui->TxFreqSpinBox->value () == qso_offset),
                 "Startup did not restore the saved audio controls.")
     && require (actual == expected,
-                QString {"Wide Graph restored RX at %1 Hz; expected %2 Hz."}.arg (actual).arg (expected));
+                QString {"Wide Graph restored RX at %1 Hz; expected %2 Hz."}.arg (actual).arg (expected))
+    && require (ui->sbFST4W_FTol->value () == 5,
+                "Startup clamped the saved FST4W tolerance.");
 }
 
 bool OperatingBandApplicationTestController::rxOffsetTransitions ()
@@ -874,6 +1476,33 @@ bool OperatingBandApplicationTestController::rxOffsetTransitions ()
   if (!require (window_->m_mode == "FST4W" && graph->rxFreq () == fst4w_center,
                 "Entering FST4W did not select its saved receive center.")) return false;
 
+  auto * plot = graph->findChild<CPlotter *> ("widePlot");
+  if (!require (plot, "Cannot find the Wide Graph plot.")) return false;
+  auto checkTolerance = [&] {
+    auto const before = plot->grab ().toImage ();
+    graph->setTol (ui->sbFST4W_FTol->value ());
+    return require (plot->grab ().toImage () == before,
+                    "The FST4W tolerance markers disagree with its tolerance control.");
+  };
+  if (!checkTolerance ()) return false;
+  graph->setTol (100);
+  auto const wideTolerance = plot->grab ().toImage ();
+  graph->setTol (5);
+  if (!require (plot->grab ().toImage () != wideTolerance,
+                "The graph cannot distinguish narrow and wide tolerance markers.")) return false;
+
+  ui->actionFST4->trigger ();
+  if (!require (window_->m_mode == "FST4" && ui->sbFtol->value () == 20,
+                "Entering FST4 did not select multi-decode tolerance.")) return false;
+  ui->actionFST4W->trigger ();
+  if (!require (window_->m_mode == "FST4W" && ui->sbFST4W_FTol->value () == 5,
+                "Returning to FST4W lost its narrow tolerance.") || !checkTolerance ()) return false;
+  window_->writeSettings ();
+  window_->m_settings->beginGroup ("Common");
+  auto const savedTolerance = window_->m_settings->value ("FST4W_FTol").toInt ();
+  window_->m_settings->endGroup ();
+  if (!require (savedTolerance == 5, "Saving after mode changes lost the FST4W tolerance.")) return false;
+
   ui->sbFST4W_RxFreq->setValue (edited_fst4w_center);
   if (!require (graph->rxFreq () == edited_fst4w_center,
                 "Editing the FST4W center did not update the graph.")) return false;
@@ -882,8 +1511,6 @@ bool OperatingBandApplicationTestController::rxOffsetTransitions ()
                 "The hidden QSO receive control moved the FST4W center.")) return false;
   ui->RxFreqSpinBox->setValue (qso_offset);
 
-  auto * plot = graph->findChild<CPlotter *> ("widePlot");
-  if (!require (plot, "Cannot find the Wide Graph plot.")) return false;
   Q_EMIT plot->setFreq1 (edited_fst4w_center, 1650);
   if (!require (ui->WSPRfreqSpinBox->value () == 1650
                 && ui->RxFreqSpinBox->value () == qso_offset
@@ -933,7 +1560,12 @@ bool OperatingBandApplicationTestController::waitUntil (
   poll.setInterval (5);
   watchdog.setSingleShot (true);
   connect (&poll, &QTimer::timeout, &loop, [&] {if (ready ()) loop.quit ();});
-  connect (&watchdog, &QTimer::timeout, &loop, &QEventLoop::quit);
+  connect (&watchdog, &QTimer::timeout, &loop, [&] {
+    // A failed readback can leave the rig error dialog running its own event loop.
+    if (window_->m_operatingFrequency.recoveryRequired () && window_->m_rigErrorMessageBox.isVisible ())
+      window_->m_rigErrorMessageBox.done (0);
+    loop.quit ();
+  });
   poll.start ();
   watchdog.start (5000);
   loop.exec ();
@@ -949,9 +1581,120 @@ bool OperatingBandApplicationTestController::waitUntil (
   return require (ready (), failure);
 }
 
+bool OperatingBandApplicationTestController::waitForFrequency (
+  std::function<bool()> const& ready, QString const& failure)
+{
+  if (!window_->m_operatingFrequency.snapshot ().pendingRx) return waitUntil (ready, failure);
+
+  // Queue one poll behind the dummy rig's command. Leave retries to the normal timer.
+  if (!require (window_->m_config.poll_dummy_rig_for_test (),
+                "Could not queue dummy radio readback.")) return false;
+  return waitUntil ([&] {
+    auto const state = window_->m_operatingFrequency.snapshot ();
+    return !state.pendingRx && !state.recoveryRequired
+      && state.establishedRxBasis == RigFrequency::Basis::Readback
+      && window_->m_rigState.frequency () == state.correctedRx && ready ();
+  }, failure);
+}
+
+// The dial as the Radio IQ window and the restore after a reopened radio handle it. The dummy radio
+// has no IQ stream, so the functions behind the window are called directly.
+bool OperatingBandApplicationTestController::radioIqDial ()
+{
+  scenario_ = "radio IQ dial";
+  auto const settled = [this] {
+    auto const state = window_->m_operatingFrequency.snapshot ();
+    return !state.pendingRx && !state.pendingTx && !window_->m_modeEntries.active ();
+  };
+
+  // the wheel and a far click: inside the band, and never with Enable Tx left on
+  window_->auto_tx_mode (true);
+  if (!require (window_->m_auto, "Cannot arm Enable Tx.")) return false;
+  if (!require (!window_->iqMoveDial (13900000.) && window_->m_operatingFrequency.rx () == 14074000 && window_->m_auto,
+                "A move out of the band in use was not refused.")) return false;
+  if (!require (window_->iqMoveDial (14079000.) && !window_->m_auto,
+                "A move of the dial left Enable Tx on.")) return false;
+  if (!waitForFrequency ([&] {return settled () && window_->m_operatingFrequency.rx () == 14079000;},
+                         "The dial did not move inside the band.")) return false;
+
+  if (!setFrequency (13995000)
+      || !require (window_->iqMoveDial (14005000.), "The dial could not be moved into a band from outside.")
+      || !waitForFrequency (settled, "The move into the band did not finish.")
+      || !setFrequency (14079000)) return false;
+
+  // a recovery that gives up keeps the dial and Monitor for the next connection
+  QScopedValueRollback<bool> const no_dialog {window_->m_rigErrorDialogActive, true};
+  bool const monitoring = window_->m_monitoring;
+  {
+    QScopedValueRollback<bool> const radio_iq {window_->m_iq_audio, true};
+    window_->beginRigRestore (false);
+    Q_EMIT window_->m_config.recovery_failed ("test");
+  }
+  if (!require (window_->m_resumeMonitorAfterRig && window_->m_resumeDial == 14079000
+                && window_->m_resumeMonitorWanted == monitoring,
+                "A recovery that gave up dropped what the next connection needs.")) return false;
+
+  // a mode chosen while the restore waits brings its own dial, in the band that was in use and
+  // not in the one the new connection starts on; also when the connection was lost with a dial
+  // request unanswered, which blocks the requests made meanwhile
+  if (!require (window_->requestBandChange (14080000, MainWindow::FrequencyRequestOrigin::Automatic)
+                && window_->m_operatingFrequency.snapshot ().pendingRx, "Cannot leave a dial request unanswered.")) return false;
+  window_->m_operatingFrequency.requireRecovery ();
+  window_->m_resumeDial = 7074000;
+  window_->m_resumeMonitorRigOnline = true;      // the dummy radio is online; no restore of it
+  window_->ui->actionFT4->trigger ();
+  if (!require (window_->m_mode == "FT4" && window_->m_operatingFrequency.snapshot ().pendingRx
+                && window_->m_resumeDial == 7047500,
+                "FT4 did not take its dial in the band to be restored, or the restore would undo it.")) return false;
+  if (!waitUntil (settled, "The change to FT4 did not finish.")) return false;
+
+  // Monitor turned on before the radio was back: the restore asks the new connection for its audio
+  window_->monitor (true);
+  int toggled {0};
+  auto const counting = connect (window_->ui->monitorButton, &QAbstractButton::toggled, this, [&toggled] {++toggled;});
+  window_->resumeMonitorAfterRigRestart ();
+  disconnect (counting);
+  if (!require (window_->m_monitoring && toggled == 2,
+                "The restore left Monitor on without asking for the audio of the new connection.")) return false;
+  // Monitor may have asked for its own last dial first; the restore then tries again after a second
+  if (!waitForFrequency (settled, "The dial that Monitor asked for did not settle.")
+      || !waitUntil ([&] {return !window_->m_resumeMonitorAfterRig && !window_->m_operatingFrequency.recoveryRequired ();},
+                     "A dial request unanswered at the loss blocked the restore.")
+      || !waitForFrequency ([&] {return settled () && window_->m_operatingFrequency.rx () == 7047500
+                                && window_->m_rigState.frequency () == 7047500;},
+                         "The radio did not get the restored dial.")) return false;
+  window_->ui->actionFT8->trigger ();
+  if (!waitForFrequency (settled, "The return to FT8 did not finish.")) return false;
+
+  // a slot's Q65 result taken up from JT65, with the period unchanged (it is saved a second after
+  // it was last set)
+  auto const saved_period = window_->m_settings->value ("TRPeriod_Q65", 30);
+  window_->ui->actionQ65->trigger ();
+  window_->ui->sbTR->setValue (120);
+  window_->ui->actionJT65->trigger ();
+  if (!waitForFrequency (settled, "The change to JT65 did not finish.")) return false;
+  if (!require (window_->ui->sbTR->value () == 120, "JT65 changed the period control.")) return false;
+  IqHuntRun::Slot slot;
+  slot.mode = IqHuntRun::Mode::Q65;
+  slot.submode = 'F';
+  slot.period_s = 120;
+  window_->m_settings->setValue ("TRPeriod_Q65", 120);
+  auto const dial = static_cast<double> (window_->m_operatingFrequency.rx ());
+  int audio {0};
+  window_->iqHuntSwitchTo (slot, dial + 1500., dial, &audio);
+  ++window_->m_iqHuntPlaceSerial;                // the placement on the dial is not under test
+  if (!require (window_->m_mode == "Q65" && window_->ui->sbSubmode->value () == 5,
+                "A Q65-120F result did not set submode F.")) return false;
+  window_->m_settings->setValue ("TRPeriod_Q65", saved_period);
+  window_->ui->actionFT8->trigger ();
+  if (!waitForFrequency (settled, "Leaving Q65 did not finish.")) return false;
+  if (monitoring != window_->m_monitoring) window_->monitor (monitoring);
+  return setFrequency (14074000);
+}
+
 bool OperatingBandApplicationTestController::setFrequency (Frequency frequency, bool band_selection)
 {
-  if (!waitUntil ([&] {
+  if (!waitForFrequency ([&] {
     auto const state = window_->m_operatingFrequency.snapshot ();
     return !state.pendingRx && !state.pendingTx;
   }, "The preceding frequency operation did not finish before the next request.")) return false;
@@ -967,7 +1710,7 @@ bool OperatingBandApplicationTestController::setFrequency (Frequency frequency, 
                 << " recovery=" << state.recoveryRequired << std::endl;
     }
   if (!require (accepted, "The frequency request was rejected.")) return false;
-  return waitUntil ([&] {
+  return waitForFrequency ([&] {
     auto const state = window_->m_operatingFrequency.snapshot ();
     return state.rx == frequency && !state.pendingRx && !state.pendingTx
       && (!window_->m_monitoring || window_->m_rigState.frequency () == state.correctedRx);
@@ -1013,7 +1756,7 @@ bool OperatingBandApplicationTestController::callRosterReception ()
   };
 
   if (!receive ("120000", "CQ W1AW FN31") || !receive ("120015", "CQ JA1ABC PM95")) return false;
-  window_->on_actionActiveStations_triggered ();
+  window_->ui->actionActiveStations->trigger ();
   auto * stations = window_->m_ActiveStationsWidget.data ();
   if (!require (stations && stations->callRoster (), "Active Stations did not open a Call Roster.")) return false;
   auto * roster = stations->callRoster ()->model ();
@@ -1092,25 +1835,16 @@ bool OperatingBandApplicationTestController::callRosterReception ()
   if (!require (dxCall->text () == "W9XYZ" && !window_->m_auto && !window_->m_rigState.ptt (),
                 "Calling a station after a directed final 73 did not start a fresh QSO.")) return false;
   dxCall->clear ();
-  auto const hideIgnoredKey = QStringLiteral ("HideIgnored");
-  auto const wasHideIgnored = config.builtin_decode_rules ().enabled (hideIgnoredKey);
-  if (!require (config.set_decode_rule_menu_switch (hideIgnoredKey, true), "Could not enable HideIgnored.")) return false;
   {
-    QFile ignoreFile {window_->m_config.writeable_data_dir ().absoluteFilePath ("ignore.list")};
-    if (!require (ignoreFile.open (QIODevice::WriteOnly | QIODevice::Text | QIODevice::Truncate),
-                  "Could not write ignore.list fixture.")) return false;
-    ignoreFile.write ("JA1ABC,\n");
-    ignoreFile.close ();
-    window_->read_ignoreList ();
+    config.mutate_hidden_stations ([] (auto& list) {
+      list = {DecodeRules::HiddenStationEntry {QStringLiteral ("JA1ABC"), false, true}};
+    });
     if (!require (roster->entryForCall ("JA1ABC") && !roster->entryForCall ("JA1ABC")->visibleByDecodeRules,
-                  "Updating ignore.list did not refresh retained Call Roster visibility.")) return false;
-    ignoreFile.remove ();
-    window_->read_ignoreList ();
+                  "Hiding a station did not refresh retained Call Roster visibility.")) return false;
+    config.mutate_hidden_stations ([] (auto& list) { list.clear (); });
     if (!require (roster->entryForCall ("JA1ABC") && roster->entryForCall ("JA1ABC")->visibleByDecodeRules,
-                  "Clearing ignore.list did not restore retained Call Roster visibility.")) return false;
+                  "Unhiding a station did not restore retained Call Roster visibility.")) return false;
   }
-  if (!require (config.set_decode_rule_menu_switch (hideIgnoredKey, wasHideIgnored),
-                "Could not restore HideIgnored setting.")) return false;
 
   scenario_ = "Call Roster calling in the live operating context";
   {
@@ -1146,6 +1880,7 @@ bool OperatingBandApplicationTestController::callRosterReception ()
       || !require (decodeId ("W1AW") && decodeId ("W9XYZ"),
                    "Starting another FT4 period erased prior roster rows.")) return false;
 
+  window_->setCompanionOpen (window_->m_activeStationsDock, false);
   window_->m_ActiveStationsWidget.reset ();
   scenario_ = "ARRL Digi scores a corrected locator after opening Active Stations";
   {
@@ -1154,7 +1889,7 @@ bool OperatingBandApplicationTestController::callRosterReception ()
     auto const * cached = roster->entryForCall ("W6ABC");
     if (!require (cached && cached->points > 2 && window_->m_activeCall.value ("W6ABC").points == cached->points,
                   "The pre-open contest decode did not populate both point displays.")) return false;
-    window_->on_actionActiveStations_triggered ();
+    window_->ui->actionActiveStations->trigger ();
     auto * score = window_->m_ActiveStationsWidget->findChild<QLabel *> ("callRosterScore");
     if (!require (score && score->isVisible () && score->text () == "0",
                   "Opening the contest roster did not show the initial score.")) return false;
@@ -1165,6 +1900,7 @@ bool OperatingBandApplicationTestController::callRosterReception ()
                         "<call:5>W6ABC <gridsquare:4>FN31 <band:3>20m <mode:3>FT4");
     if (!require (window_->m_score == 2 && score->text () == "2",
                   "The logged FN31 grid did not replace the cached CM87 distance in the score.")) return false;
+    window_->setCompanionOpen (window_->m_activeStationsDock, false);
     window_->m_ActiveStationsWidget.reset ();
   }
   window_->set_mode ("FT8", ModeEntry::RetunePolicy::Preserve);
@@ -1258,7 +1994,7 @@ bool OperatingBandApplicationTestController::enter (QString const& text, Frequen
   editor->selectAll ();
   for (auto const character : text) key (editor, 0, QString {character});
   key (editor, Qt::Key_Return);
-  return waitUntil ([&] {
+  return waitForFrequency ([&] {
     auto const state = window_->m_operatingFrequency.snapshot ();
     auto const band = window_->m_config.bands ()->find (expected);
     return state.rx == expected && !state.pendingRx && !state.pendingTx
@@ -1281,7 +2017,7 @@ bool OperatingBandApplicationTestController::dialFrequencyControls ()
                 "Wheel-capable main window controls lost Qt::WheelFocus.")) return false;
 
   auto expectFrequency = [&] (Frequency expected, QString const& message) {
-    return waitUntil ([&] {
+    return waitForFrequency ([&] {
       return window_->m_operatingFrequency.rx () == expected
         && window_->m_rigState.frequency () == expected
         && !window_->m_operatingFrequency.snapshot ().pendingRx;
@@ -1488,7 +2224,7 @@ bool OperatingBandApplicationTestController::editorRequests ()
   if (!setFrequency (14081000)) return false;
   if (!require (box->currentIndex () == row20 && activate (row20),
                 "Cannot activate the already-selected working row.")) return false;
-  if (!waitUntil ([&] {
+  if (!waitForFrequency ([&] {
     return window_->m_operatingFrequency.rx () == 14074000
       && !window_->m_operatingFrequency.snapshot ().pendingRx;
   }, "Activating the selected row did not request its frequency.")) return false;
@@ -1534,8 +2270,8 @@ bool OperatingBandApplicationTestController::editorRequests ()
                   && window_->m_first_error && !window_->m_operatingFrequency.recoveryRequired (),
                   "Starting TCI monitoring used the previous OOB band instead of the accepted target.")) return false;
   }
-  if (!waitUntil ([&] {return !window_->m_operatingFrequency.snapshot ().pendingRx;},
-                   "The TCI OOB-to-valid request did not settle.")) return false;
+  if (!waitForFrequency ([&] {return !window_->m_operatingFrequency.snapshot ().pendingRx;},
+                          "The TCI OOB-to-valid request did not settle.")) return false;
   return setFrequency (14074000, true);
 }
 
@@ -1658,8 +2394,8 @@ bool OperatingBandApplicationTestController::modeEntry ()
   window_->ui->actionEcho->trigger ();
   if (!require (!window_->m_monitoring && !window_->ui->monitorButton->isChecked (),
                 "Same-band Echo entry returned with Monitor enabled.")) return false;
-  if (!require (!window_->m_wideGraph->isHidden () && window_->m_fastGraph->isHidden ()
-                && !window_->m_echoGraph->isHidden (),
+  if (!require (!DockWorkspace::isHidden (window_->m_wideGraphDock) && DockWorkspace::isHidden (window_->m_fastGraphDock)
+                && !DockWorkspace::isHidden (window_->m_echoGraphDock),
                 "Echo entry did not show its wide and supplemental spectrum graphs.")) return false;
   if (!waitUntil ([&] {
     auto const state = window_->m_operatingFrequency.snapshot ();
@@ -1676,8 +2412,8 @@ bool OperatingBandApplicationTestController::modeEntry ()
                 "An external Echo band change did not stop Monitor.")) return false;
 
   window_->ui->actionFT8->trigger ();
-  if (!require (!window_->m_wideGraph->isHidden () && window_->m_fastGraph->isHidden ()
-                && window_->m_echoGraph->isHidden (),
+  if (!require (!DockWorkspace::isHidden (window_->m_wideGraphDock) && DockWorkspace::isHidden (window_->m_fastGraphDock)
+                && DockWorkspace::isHidden (window_->m_echoGraphDock),
                 "Leaving Echo did not restore the wide graph and hide the supplemental graph.")) return false;
   if (!require (window_->m_config.enable_VHF_features (), "Submode restore needs the VHF features.")) return false;
   auto const saved_jt9_submode = window_->m_settings->value ("SubMode", 0);
@@ -1707,7 +2443,7 @@ bool OperatingBandApplicationTestController::modeEntry ()
   if (!setFrequency (14998500)) return false;
   window_->ui->RxFreqSpinBox->setValue (1500);
   window_->ui->actionFreqCal->trigger ();
-  if (!waitUntil ([&] {
+  if (!waitForFrequency ([&] {
     auto const state = window_->m_operatingFrequency.snapshot ();
     return state.rx == 9998500 && !state.pendingRx && !state.pendingTx;
   }, "FreqCal did not start at the first reference despite being near the later reference.")) return false;
@@ -1716,7 +2452,7 @@ bool OperatingBandApplicationTestController::modeEntry ()
                 && window_->m_frequency_list_fcal_iter->frequency_ == 10000000,
                 "FreqCal's iterator or audio control disagrees with its initial reference.")) return false;
   window_->freqCalStep ();
-  if (!waitUntil ([&] {
+  if (!waitForFrequency ([&] {
     auto const state = window_->m_operatingFrequency.snapshot ();
     return state.rx == 14998500 && !state.pendingRx && !state.pendingTx;
   }, "FreqCal did not step from its initial reference to the second reference.")) return false;
@@ -1724,14 +2460,14 @@ bool OperatingBandApplicationTestController::modeEntry ()
   if (!setFrequency (14998500)) return false;
   window_->ui->RxFreqSpinBox->setValue (1700);
   window_->ui->actionFreqCal->trigger ();
-  if (!waitUntil ([&] {
+  if (!waitForFrequency ([&] {
     auto const state = window_->m_operatingFrequency.snapshot ();
     return state.rx == 9998500 && !state.pendingRx && !state.pendingTx;
   }, "FreqCal's initial reference depended on the prior audio control value.")) return false;
   if (!require (window_->ui->RxFreqSpinBox->value () == 1500,
                 "Normal FreqCal entry retained the prior mode's audio offset.")) return false;
   window_->ui->RxFreqSpinBox->setValue (1700);
-  if (!waitUntil ([&] {
+  if (!waitForFrequency ([&] {
     auto const state = window_->m_operatingFrequency.snapshot ();
     return state.rx == 9998300 && !state.pendingRx && !state.pendingTx;
   }, "FreqCal did not establish the changed audio reference.")) return false;
@@ -1740,7 +2476,7 @@ bool OperatingBandApplicationTestController::modeEntry ()
                 && window_->m_operatingFrequency.rx () == 9998300,
                 "Preserving FreqCal changed its dial/audio reference pair.")) return false;
   window_->freqCalStep ();
-  if (!waitUntil ([&] {
+  if (!waitForFrequency ([&] {
     auto const state = window_->m_operatingFrequency.snapshot ();
     return state.rx == 14998300 && !state.pendingRx && !state.pendingTx;
   }, "FreqCal did not advance to the reference that will be removed.")) return false;
@@ -1755,7 +2491,7 @@ bool OperatingBandApplicationTestController::modeEntry ()
                 && !window_->m_operatingFrequency.snapshot ().pendingRx,
                 "Editing FreqCal audio retuned through a removed reference.")) return false;
   window_->freqCalStep ();
-  if (!waitUntil ([&] {
+  if (!waitForFrequency ([&] {
     auto const state = window_->m_operatingFrequency.snapshot ();
     return state.rx == 9998200 && !state.pendingRx && !state.pendingTx;
   }, "FreqCal did not safely resume at the remaining reference after the list shrank.")) return false;
@@ -1763,7 +2499,7 @@ bool OperatingBandApplicationTestController::modeEntry ()
   frequencies->frequency_list ({item (10000000, Modes::FreqCal), item (15000000, Modes::FreqCal)});
   auto const monitoring_before_reference = window_->m_monitoring;
   window_->ui->RxFreqSpinBox->setValue (1000);
-  if (!waitUntil ([&] {
+  if (!waitForFrequency ([&] {
     auto const state = window_->m_operatingFrequency.snapshot ();
     return !state.pendingRx && !state.pendingTx;
   }, "FreqCal did not settle after the audio change before choosing a reference.")) return false;
@@ -1775,7 +2511,7 @@ bool OperatingBandApplicationTestController::modeEntry ()
     }
   if (!require (reference_row >= 0, "The FreqCal fixture lost its 15 MHz reference row.")) return false;
   window_->on_bandComboBox_activated (reference_row);
-  if (!waitUntil ([&] {
+  if (!waitForFrequency ([&] {
     auto const state = window_->m_operatingFrequency.snapshot ();
     return state.rx == 14999000 && !state.pendingRx && !state.pendingTx;
   }, "Choosing a FreqCal reference did not put it at the Rx audio frequency.")) return false;
@@ -1783,34 +2519,34 @@ bool OperatingBandApplicationTestController::modeEntry ()
                 && window_->m_frequency_list_fcal_iter->frequency_ == 15000000,
                 "Choosing a FreqCal reference left the calibration position elsewhere.")) return false;
   window_->freqCalStep ();
-  if (!waitUntil ([&] {
+  if (!waitForFrequency ([&] {
     auto const state = window_->m_operatingFrequency.snapshot ();
     return state.rx == 9999000 && !state.pendingRx && !state.pendingTx;
   }, "The calibration cycle did not continue from the chosen FreqCal reference.")) return false;
   window_->on_bandComboBox_activated (reference_row);
-  if (!waitUntil ([&] {
+  if (!waitForFrequency ([&] {
     auto const state = window_->m_operatingFrequency.snapshot ();
     return state.rx == 14999000 && !state.pendingRx && !state.pendingTx;
   }, "Choosing the FreqCal reference again did not put it at the Rx audio frequency.")) return false;
   window_->ui->RxFreqSpinBox->setValue (1200);
-  if (!waitUntil ([&] {
+  if (!waitForFrequency ([&] {
     auto const state = window_->m_operatingFrequency.snapshot ();
     return state.rx == 14998800 && !state.pendingRx && !state.pendingTx;
   }, "A FreqCal audio change after choosing a reference did not keep that reference.")) return false;
   window_->ui->RxFreqSpinBox->setValue (1000);
-  if (!waitUntil ([&] {
+  if (!waitForFrequency ([&] {
     auto const state = window_->m_operatingFrequency.snapshot ();
     return state.rx == 14999000 && !state.pendingRx && !state.pendingTx
       && window_->m_rigState.frequency () == state.correctedRx;
   }, "FreqCal did not return to the 1000 Hz audio reference.")) return false;
   if (!setFrequency (window_->m_operatingFrequency.rx () + 1000, true)) return false;
-  if (!waitUntil ([&] {
+  if (!waitForFrequency ([&] {
     auto const state = window_->m_operatingFrequency.snapshot ();
     return state.rx == 15000000 && !state.pendingRx && !state.pendingTx;
   }, "A 1 kHz FreqCal dial step onto a reference frequency was not a plain step.")) return false;
   window_->monitor (false);
   window_->ui->monitorButton->click ();
-  if (!waitUntil ([&] {
+  if (!waitForFrequency ([&] {
     auto const state = window_->m_operatingFrequency.snapshot ();
     return window_->m_monitoring && state.rx == 15000000 && !state.pendingRx && !state.pendingTx;
   }, "Restarting Monitor pulled a FreqCal dial set to a reference frequency back to reference - Rx.")) return false;
@@ -1846,7 +2582,7 @@ bool OperatingBandApplicationTestController::modeEntry ()
                 && window_->m_config.rig_cannot_tune (1600000000),
                 "The set ranges did not reach the FreqCal checks.")) return false;
   window_->ui->actionFreqCal->trigger ();
-  if (!waitUntil ([&] {
+  if (!waitForFrequency ([&] {
     auto const state = window_->m_operatingFrequency.snapshot ();
     return state.rx == 9998500 && !state.pendingRx && !state.pendingTx;
   }, "FreqCal entry did not skip the reference the radio cannot tune.")) return false;
@@ -1855,15 +2591,17 @@ bool OperatingBandApplicationTestController::modeEntry ()
                 && window_->statusBar ()->currentMessage ().contains ("10.000 MHz"),
                 "FreqCal did not name the first reference the radio can tune.")) return false;
   window_->freqCalStep ();
-  if (!waitUntil ([&] {
+  if (!waitForFrequency ([&] {
     auto const state = window_->m_operatingFrequency.snapshot ();
     return state.rx == 14998500 && !state.pendingRx && !state.pendingTx
+      && window_->m_frequency_list_fcal_iter != frequencies->end ()
       && window_->m_frequency_list_fcal_iter->frequency_ == 15000000;
   }, "FreqCal did not step to the second tunable reference.")) return false;
   window_->freqCalStep ();
-  if (!waitUntil ([&] {
+  if (!waitForFrequency ([&] {
     auto const state = window_->m_operatingFrequency.snapshot ();
     return state.rx == 9998500 && !state.pendingRx && !state.pendingTx
+      && window_->m_frequency_list_fcal_iter != frequencies->end ()
       && window_->m_frequency_list_fcal_iter->frequency_ == 10000000;
   }, "The FreqCal cycle did not wrap past the reference the radio cannot tune.")) return false;
 
@@ -1890,7 +2628,7 @@ bool OperatingBandApplicationTestController::modeEntry ()
   window_->ui->actionFT8->trigger ();
   if (!setFrequency (14998500)) return false;
   window_->ui->actionFreqCal->trigger ();
-  if (!waitUntil ([&] {
+  if (!waitForFrequency ([&] {
     auto const state = window_->m_operatingFrequency.snapshot ();
     return state.rx == 150100 && !state.pendingRx && !state.pendingTx;
   }, "FreqCal did not start at a reference just inside the radio's range.")) return false;
@@ -1908,7 +2646,7 @@ bool OperatingBandApplicationTestController::modeEntry ()
   if (!require (window_->ui->freqcal_range_check_box->isHidden (),
                 "The Ignore range box is visible outside FreqCal.")) return false;
   window_->ui->actionFreqCal->trigger ();
-  if (!waitUntil ([&] {
+  if (!waitForFrequency ([&] {
     auto const state = window_->m_operatingFrequency.snapshot ();
     return state.rx == 9998500 && !state.pendingRx && !state.pendingTx;
   }, "FreqCal entry did not skip the reference below the range before Ignore range is ticked.")) return false;
@@ -1918,7 +2656,7 @@ bool OperatingBandApplicationTestController::modeEntry ()
                 "The Ignore range box is not shown unchecked in FreqCal.")) return false;
   window_->statusBar ()->clearMessage ();
   window_->ui->freqcal_range_check_box->setChecked (true);
-  if (!waitUntil ([&] {
+  if (!waitForFrequency ([&] {
     auto const state = window_->m_operatingFrequency.snapshot ();
     return state.rx == 98500 && !state.pendingRx && !state.pendingTx;
   }, "Ticking Ignore range did not restart FreqCal at the first reference.")) return false;
@@ -1928,9 +2666,10 @@ bool OperatingBandApplicationTestController::modeEntry ()
                 && !window_->statusBar ()->currentMessage ().contains ("radio's range"),
                 "Ignore range did not select the first reference quietly.")) return false;
   window_->ui->freqcal_range_check_box->setChecked (false);
-  if (!waitUntil ([&] {
+  if (!waitForFrequency ([&] {
     auto const state = window_->m_operatingFrequency.snapshot ();
     return state.rx == 9998500 && !state.pendingRx && !state.pendingTx
+      && window_->m_frequency_list_fcal_iter != frequencies->end ()
       && window_->m_frequency_list_fcal_iter->frequency_ == 10000000;
   }, "Unticking Ignore range did not return FreqCal to the first reference in range.")) return false;
   if (!require (!window_->m_config.rig_range_override (),
@@ -1941,14 +2680,14 @@ bool OperatingBandApplicationTestController::modeEntry ()
   window_->ui->actionFT8->trigger ();
   if (!setFrequency (14998500)) return false;
   window_->ui->actionFreqCal->trigger ();
-  if (!waitUntil ([&] {
+  if (!waitForFrequency ([&] {
     auto const state = window_->m_operatingFrequency.snapshot ();
     return state.rx == 98500 && !state.pendingRx && !state.pendingTx;
   }, "A saved Ignore range was not honoured on FreqCal entry.")) return false;
   if (!require (window_->ui->freqcal_range_check_box->isChecked (),
                 "A saved Ignore range was not shown checked in FreqCal.")) return false;
   window_->ui->freqcal_range_check_box->setChecked (false);
-  if (!waitUntil ([&] {
+  if (!waitForFrequency ([&] {
     auto const state = window_->m_operatingFrequency.snapshot ();
     return state.rx == 9998500 && !state.pendingRx && !state.pendingTx;
   }, "Clearing the saved Ignore range did not return FreqCal to a reference in range.")) return false;
@@ -1966,45 +2705,75 @@ bool OperatingBandApplicationTestController::modeEntry ()
                 && window_->m_operatingFrequency.rx () == 14091000
                 && !window_->m_operatingFrequency.snapshot ().pendingRx,
                 "Entering Hound replaced the nonstandard operating frequency.")) return false;
+  if (!require (window_->ui->houndButton->accessibleDescription ().contains ("Return to ordinary FT8 without changing the dial"),
+                "Entering Hound did not update its shortcut description.")) return false;
   window_->on_houndButton_clicked (false);
+  if (!require (window_->m_operatingFrequency.rx () == 14091000
+                && window_->ui->houndButton->accessibleDescription ().contains ("Enter FT8 Hound"),
+                "Leaving Hound retuned or kept its shortcut description.")) return false;
+
+  window_->m_config.setSpecial_Q65_Pileup ();
+  window_->ui->actionQ65->trigger ();
+  if (!setFrequency (50290000, true)) return false;
+  if (!require (window_->ui->q65Button->accessibleDescription ().contains ("Leave Q65 Pileup. The dial may retune"),
+                "Entering Q65 Pileup did not update its shortcut description.")) return false;
+  window_->ui->q65Button->click ();
+  if (!waitForFrequency ([&] {
+    auto const state = window_->m_operatingFrequency.snapshot ();
+    return state.rx == 50275000 && !state.pendingRx && !state.pendingTx;
+  }, "Leaving Q65 Pileup did not return to the working frequency.")) return false;
+  if (!require (window_->m_specOp == MainWindow::SpecOp::NONE
+                && window_->ui->q65Button->accessibleDescription ().contains ("Q65 is active."),
+                "Leaving Q65 Pileup kept its shortcut description.")) return false;
+  window_->ui->actionFT8->trigger ();
   if (!setFrequency (14074000, true)) return false;
   if (!require (window_->m_config.enable_VHF_features () && !window_->ui->cbFast9->isChecked (),
                 "The remote JT9 fixture requires VHF features and initially disabled fast mode.")) return false;
+  window_->ui->lower_panel_widget->hide ();
   window_->remote_configure ("JT9", 50, "E", true, 15, 1200, {}, {}, false);
   if (!waitUntil ([&] {
     auto const state = window_->m_operatingFrequency.snapshot ();
     return !state.pendingRx && !state.pendingTx && !window_->m_modeEntries.active ();
   }, "Remote JT9 configuration did not finish its mode-entry request.")) return false;
+  window_->ui->lower_panel_widget->show ();
   if (!require (window_->m_mode == "JT9" && window_->m_bFast9
                 && window_->ui->cbFast9->isChecked () && window_->ui->sbSubmode->value () == 4
                 && window_->m_TRperiod == 15 && window_->ui->RxFreqSpinBox->value () == 1200,
                 "Fast JT9 setup overwrote the remote configuration's submode, period, or RX audio frequency.")) return false;
-  if (!require (window_->m_wideGraph->isHidden () && !window_->m_fastGraph->isHidden (),
+  if (!require (DockWorkspace::isHidden (window_->m_wideGraphDock) && !DockWorkspace::isHidden (window_->m_fastGraphDock),
                 "Fast JT9 did not select the fast spectrum graph.")) return false;
   auto const saved_jt9_fast = window_->m_settings->value ("JT9_Fast", false);
   window_->m_settings->setValue ("JT9_Fast", true);
-  window_->m_wideGraph->setWindowState (Qt::WindowMinimized);
+  auto * wideGraphWindow = window_->m_wideGraph->window ();
+  wideGraphWindow->setWindowState (Qt::WindowMinimized);
   window_->ui->actionFreqCal->trigger ();
   if (!waitUntil ([&] {
     auto const state = window_->m_operatingFrequency.snapshot ();
     return !state.pendingRx && !state.pendingTx && !window_->m_modeEntries.active ();
   }, "FreqCal entry from fast JT9 did not finish.")) return false;
   if (!require (window_->m_mode == "FreqCal" && !window_->m_bFast9 && !window_->m_bFastMode
-                && !window_->m_wideGraph->isHidden () && window_->m_fastGraph->isHidden ()
-                && !window_->m_wideGraph->isMinimized ()
+                && !DockWorkspace::isHidden (window_->m_wideGraphDock) && DockWorkspace::isHidden (window_->m_fastGraphDock)
+                && !wideGraphWindow->isMinimized ()
                 && !window_->ui->sbTR->isHidden () && window_->ui->TxFreqSpinBox->isHidden ()
                 && window_->m_settings->value ("JT9_Fast").toBool (),
                 "FreqCal inherited fast JT9 processing, presentation, or controls.")) return false;
   window_->m_settings->setValue ("JT9_Fast", saved_jt9_fast);
   window_->ui->actionFT8->trigger ();
   if (!require (!window_->m_bFast9 && !window_->m_bFastMode
-                && !window_->m_wideGraph->isHidden () && window_->m_fastGraph->isHidden (),
+                && !DockWorkspace::isHidden (window_->m_wideGraphDock) && DockWorkspace::isHidden (window_->m_fastGraphDock),
                 "Leaving fast JT9 did not restore non-fast state and the wide graph.")) return false;
   if (!setFrequency (14074000, true)) return false;
   bool gui_tick = false;
   auto const tick = connect (&window_->m_guiTimer, &QTimer::timeout, this, [&] {gui_tick = true;});
   window_->m_guiTimer.start (100);
   window_->ui->actionQ65->trigger ();
+  auto * averaging = window_->ui->actionInclude_averaging;
+  bool const savedAveraging = averaging->isChecked ();
+  averaging->setChecked (true);
+  averaging->setVisible (false);
+  bool const averagingWhileHidden = window_->averagingEnabled ();
+  averaging->setVisible (true);
+  averaging->setChecked (savedAveraging);
   auto const ticked = waitUntil ([&] {return gui_tick;}, "The normal GUI scheduler did not run.");
   window_->m_guiTimer.stop ();
   disconnect (tick);
@@ -2012,6 +2781,8 @@ bool OperatingBandApplicationTestController::modeEntry ()
                            && window_->nominalRxBand () == "20m",
                            "A normal GUI update changed the authoritative operating band.")) return false;
   window_->ui->actionFT8->trigger ();
+  if (!require (averagingWhileHidden && !window_->supportsAveraging (),
+                "Averaging eligibility did not follow Q65 and FT8 mode entry.")) return false;
   return setFrequency (14074000, true);
 }
 
@@ -2032,7 +2803,7 @@ bool OperatingBandApplicationTestController::mskModeExit ()
   std::array<Destination, 4> const destinations {{
     {"FT8", window_->ui->actionFT8, 50313000, 15},
     {"FT4", window_->ui->actionFT4, 50318000, 7.5},
-    {"Q65", window_->ui->actionQ65, 50275000, 30},
+    {"Q65", window_->ui->actionQ65, 50275000, 120},
     {"JT65", window_->ui->actionJT65, 50276000, 60}
   }};
   QScopedValueRollback<int> remembered_period {m_msk144_tr6, 5};
@@ -2042,8 +2813,8 @@ bool OperatingBandApplicationTestController::mskModeExit ()
       {
         scenario_ = QString {"MSK144 to %1 with %2 radio work"}.arg (
           destination.mode, pending ? "pending" : "settled");
-        window_->m_settings->setValue ("TRPeriod_Q65", 30);
-        window_->ui->actionMSK144->trigger ();
+        // The fixture selects 2 m next, so skip the working frequency on the previous band.
+        window_->set_mode ("MSK144", ModeEntry::RetunePolicy::Preserve);
         if (!setFrequency (144360000, true)) return false;
         window_->ui->sbTR->setValue (30);
         m_msk144_tr6 = 5;
@@ -2052,7 +2823,8 @@ bool OperatingBandApplicationTestController::mskModeExit ()
         if (destination.mode == "FT8" && !pending
             && !waitUntil ([&] {return restore.intercepted ();},
                            "The held MSK144 restore did not reach its timer delivery checkpoint.")) return false;
-        if (!require (window_->m_mode == "MSK144" && restore.hold (),
+        if (!require (window_->m_mode == "MSK144" && window_->m_msk144basefreq == 50280000
+                      && window_->m_TRperiod == 30 && restore.hold (),
                       "The MSK144 exit fixture did not arm its band-period restore callback.")) return false;
 
         QVector<RigFrequency::Request> held;
@@ -2079,6 +2851,8 @@ bool OperatingBandApplicationTestController::mskModeExit ()
           if (result.request.target == destination.frequency) target_requested = true;
           if (result.request.target == 50278000) intermediate_jt9 = true;
         });
+        if (destination.mode == "Q65")
+          window_->m_settings->setValue ("TRPeriod_Q65", int (destination.period));
         destination.action->trigger ();
         if (!require (window_->m_mode == destination.mode
                       && window_->m_TRperiod == destination.period
@@ -2086,17 +2860,24 @@ bool OperatingBandApplicationTestController::mskModeExit ()
                       "Leaving MSK144 did not finish the destination mode setup.")) return false;
         if (pending)
           {
-            if (!require (window_->m_pendingModeRetune.pending () && !target_requested,
+            auto const still_held = [&] {
+              auto const state = window_->m_operatingFrequency.snapshot ();
+              return window_->m_pendingModeRetune.pending () && !target_requested
+                && state.pendingRx && state.pendingTx
+                && RigFrequency::same_operation (window_->m_operatingFrequency.outstandingRxRequest (), held.at (0));
+            };
+            if (!require (still_held (),
                           "Mode entry did not wait for the pending radio paths.")) return false;
             for (auto const& request : held)
               Q_EMIT window_->m_config.frequency_result (
                 {request, RigFrequency::Outcome::Pending, RigFrequency::Basis::Retained, 0});
-            if (!require (window_->m_pendingModeRetune.pending () && !target_requested,
+            if (!require (still_held (),
                           "Request acceptance was mistaken for radio readiness.")) return false;
             Q_EMIT window_->m_config.frequency_result (
               {held.at (0), RigFrequency::Outcome::Established,
                RigFrequency::Basis::Readback, held.at (0).target});
             if (!require (window_->m_pendingModeRetune.pending () && !target_requested
+                          && window_->m_operatingFrequency.rx () == held.at (0).target
                           && !window_->m_operatingFrequency.snapshot ().pendingRx
                           && window_->m_operatingFrequency.snapshot ().pendingTx,
                           "RX readiness incorrectly released a mode retune while TX was pending.")) return false;
@@ -2111,6 +2892,7 @@ bool OperatingBandApplicationTestController::mskModeExit ()
             && window_->m_rigState.frequency () == state.correctedRx;
         }, "Leaving MSK144 did not establish the destination working frequency.")) return false;
         if (!require (target_requested && !intermediate_jt9
+                      && window_->m_operatingFrequency.snapshot ().establishedRxBasis == RigFrequency::Basis::Readback
                       && window_->m_msk144basefreq == 0
                       && window_->ui->bandComboBox->currentText () == "6m"
                       && window_->m_bandReportingTimer.interval () == int (600 * destination.period)
@@ -2426,7 +3208,11 @@ bool OperatingBandApplicationTestController::rigFailureConfigurationsMenu ()
   window_->ui->actionAstronomical_data->setChecked (true);
   if (!require (window_->m_astroWidget != nullptr,
                 "Astronomical Data did not open for the rig-failure test.")) return false;
-  window_->m_config.transceiver_offline ();
+  {
+    QScopedValueRollback<bool> const radio_iq {window_->m_iq_audio, true};
+    window_->m_rigState.ptt (true);            // closed while transmitting
+    window_->m_config.transceiver_offline ();
+  }
   if (!waitUntil ([&] {return !window_->m_config.is_transceiver_online ();},
                   "The dummy transceiver did not go offline.")) return false;
   window_->astroUpdate ();
@@ -2435,6 +3221,8 @@ bool OperatingBandApplicationTestController::rigFailureConfigurationsMenu ()
   if (!require (!window_->m_config.is_transceiver_online (),
                 "astroUpdate() or reapplyCurrentRigFrequencyCorrection() reopened an offline transceiver."))
     return false;
+  if (!require (window_->nominalFrequencyChangeAllowed (MainWindow::FrequencyRequestOrigin::Automatic),
+                "The PTT of a closed connection blocks a change of the dial.")) return false;
 
   // Verify re-entrancy protection while m_rigErrorMessageBox.exec() is open,
   // and verify clicking Configurations... resets m_first_error and queues popup().
@@ -2483,14 +3271,17 @@ bool OperatingBandApplicationTestController::rigFailureConfigurationsMenu ()
 
   // Neither astroUpdate() nor another rigFailure() may dismiss the open menu.
   window_->astroUpdate ();
-  window_->rigFailure ("Failure while menu open", false);
+  auto const report_time = QStringLiteral ("2020-01-02T03:04:05.678Z");
+  auto const reported_at = QDateTime::fromString (report_time, Qt::ISODateWithMs);
+  window_->rigFailure ("Failure while menu open", false, reported_at);
   QCoreApplication::processEvents ();
   if (!require (window_->ui->menuConfig->isVisible ()
                 && !window_->m_rigErrorMessageBox.isVisible ()
                 && !window_->m_config.is_transceiver_online ()
                 && window_->m_deferredRigFailure.has_value ()
                 && window_->m_deferredRigFailure->reason == "Failure while menu open"
-                && window_->m_deferredRigFailure->show_reason,
+                && window_->m_deferredRigFailure->show_reason
+                && window_->m_deferredRigFailure->reported_at == reported_at,
                 "The open Configurations menu was dismissed or lost deferred failure details."))
     return false;
 
@@ -2505,8 +3296,9 @@ bool OperatingBandApplicationTestController::rigFailureConfigurationsMenu ()
     deferred_dialog_seen = true;
     deferred_dialog_matched = window_->m_rigErrorMessageBox.informativeText ()
         .contains ("Failure while menu open")
-      && window_->m_rigErrorMessageBox.detailedText ()
-        .contains ("Failure while menu open");
+      && window_->m_rigErrorMessageBox.detailedText ().contains ("Failure while menu open")
+      && window_->m_rigErrorMessageBox.detailedText ().endsWith (
+        QStringLiteral ("Timestamp: ") + report_time);
     if (auto * retry = window_->m_rigErrorMessageBox.button (MessageBox::Retry))
       retry->click ();
   });
@@ -2520,7 +3312,7 @@ bool OperatingBandApplicationTestController::rigFailureConfigurationsMenu ()
     return false;
   drive_deferred_dialog.stop ();
   if (!require (deferred_dialog_matched && !window_->m_deferredRigFailure.has_value (),
-                "The deferred rig failure dialog did not preserve reason/show_reason or clear state."))
+                "The deferred rig failure dialog did not preserve its reason or timestamp, or did not clear state."))
     return false;
   if (!waitUntil ([&] {return window_->m_rigState.online ();},
                   "Retrying from the deferred rig failure dialog did not bring the dummy radio online."))
@@ -2537,6 +3329,117 @@ bool OperatingBandApplicationTestController::rigFailureConfigurationsMenu ()
                   "The Monitor frequency request did not finish.")) return false;
   if (!require (window_->m_monitoring && frequency.rx () == newDial && window_->m_rigState.frequency () == newDial,
                 "Cycling Monitor after reconnect restored the previous dial.")) return false;
+
+  // Verify frequency_failure surfaces its guidance, includes diagnostic details
+  // in Show Details only, defaults and focuses Retry while recovery is required,
+  // and resets default/focus back to Ok on a subsequent ordinary rig failure.
+  {
+    auto const headline = QStringLiteral (
+      "Frequency application could not be established.");
+    auto const retry_prompt = QStringLiteral ("Retry rig control to restore the requested frequency");
+    auto const detail_line = QStringLiteral (
+      "Path: RX | Target: 14.074000 MHz | Last readback: 14.073500 MHz | Resolution: 1 Hz | Outcome: backend=Failed, adapter=Failed");
+    bool freq_dialog_seen {false};
+    bool freq_dialog_ok {false};
+    QTimer drive_freq_dialog;
+    drive_freq_dialog.setInterval (10);
+    connect (&drive_freq_dialog, &QTimer::timeout, this, [&] {
+      if (!window_->m_rigErrorMessageBox.isVisible ()) return;
+      drive_freq_dialog.stop ();
+      freq_dialog_seen = true;
+      auto * retry = window_->m_rigErrorMessageBox.button (MessageBox::Retry);
+      auto const info = window_->m_rigErrorMessageBox.informativeText ();
+      auto const detail = window_->m_rigErrorMessageBox.detailedText ();
+      freq_dialog_ok = retry != nullptr
+        && info.contains (headline)
+        && info.contains (retry_prompt)
+        && !info.contains (detail_line)
+        && !info.contains ("Do you want to reconfigure")
+        && detail.contains (headline)
+        && detail.contains (detail_line)
+        && window_->m_rigErrorMessageBox.defaultButton () == retry
+        && window_->m_rigErrorMessageBox.focusWidget () == retry;
+      if (retry) retry->click ();
+      else window_->m_rigErrorMessageBox.done (0);
+    });
+
+    drive_freq_dialog.start ();
+    Q_EMIT window_->m_config.frequency_failure (headline + '\n' + detail_line);
+    drive_freq_dialog.stop ();
+
+    if (!require (freq_dialog_seen && freq_dialog_ok,
+                  "frequency_failure dialog did not surface reason/details or default and focus Retry."))
+      return false;
+    if (!waitUntil ([&] {
+      return !window_->m_operatingFrequency.recoveryRequired () && window_->m_rigState.online ();
+    }, "Clicking Retry on frequency_failure did not clear recovery and bring the dummy radio online."))
+      return false;
+
+    bool ordinary_dialog_seen {false};
+    bool ordinary_dialog_ok {false};
+    QTimer drive_ordinary_dialog;
+    drive_ordinary_dialog.setInterval (10);
+    connect (&drive_ordinary_dialog, &QTimer::timeout, this, [&] {
+      if (!window_->m_rigErrorMessageBox.isVisible ()) return;
+      drive_ordinary_dialog.stop ();
+      ordinary_dialog_seen = true;
+      auto * ok = window_->m_rigErrorMessageBox.button (MessageBox::Ok);
+      auto const info = window_->m_rigErrorMessageBox.informativeText ();
+      ordinary_dialog_ok = ok != nullptr
+        && !info.contains (headline)
+        && !info.contains (retry_prompt)
+        && info.contains ("Do you want to reconfigure")
+        && window_->m_rigErrorMessageBox.defaultButton () == ok
+        && window_->m_rigErrorMessageBox.focusWidget () == ok;
+      window_->m_rigErrorMessageBox.done (0);
+    });
+
+    window_->m_first_error = false;
+    drive_ordinary_dialog.start ();
+    window_->rigFailure ("Ordinary rig failure", false);
+    drive_ordinary_dialog.stop ();
+
+    if (!require (ordinary_dialog_seen && ordinary_dialog_ok,
+                  "Reused rig failure dialog did not reset default/focus back to Ok or clear prior summary."))
+      return false;
+    if (!waitUntil ([&] {return !window_->m_rigErrorMessageBox.isVisible ();},
+                    "Ordinary rig failure dialog did not close."))
+      return false;
+
+    // Every failure source must offer Retry while frequency recovery is pending.
+    auto const check_pending_recovery = [&] (auto const& emit_failure, QString const& expected_summary) {
+      bool dialog_ok {false};
+      QTimer drive_dialog;
+      drive_dialog.setInterval (10);
+      connect (&drive_dialog, &QTimer::timeout, this, [&] {
+        if (!window_->m_rigErrorMessageBox.isVisible ()) return;
+        drive_dialog.stop ();
+        auto * retry = window_->m_rigErrorMessageBox.button (MessageBox::Retry);
+        auto const info = window_->m_rigErrorMessageBox.informativeText ();
+        dialog_ok = retry != nullptr
+          && info.startsWith (expected_summary + retry_prompt)
+          && !info.contains ("Do you want to reconfigure")
+          && window_->m_rigErrorMessageBox.defaultButton () == retry
+          && window_->m_rigErrorMessageBox.focusWidget () == retry;
+        if (retry) retry->click ();
+        else window_->m_rigErrorMessageBox.done (0);
+      });
+      window_->m_operatingFrequency.requireRecovery ();
+      drive_dialog.start ();
+      emit_failure ();
+      drive_dialog.stop ();
+      return require (dialog_ok, "A rig failure during frequency recovery did not prompt for and default to Retry.")
+        && waitUntil ([&] {
+          return !window_->m_operatingFrequency.recoveryRequired () && window_->m_rigState.online ();
+        }, "Retry did not complete the pending frequency recovery.");
+    };
+    if (!check_pending_recovery ([&] {
+      Q_EMIT window_->m_config.transceiver_failure ("CAT connection lost");
+    }, QString {})) return false;
+    if (!check_pending_recovery ([&] {
+      Q_EMIT window_->m_config.recovery_failed ("Authentication failed");
+    }, QStringLiteral ("Authentication failed\n"))) return false;
+  }
 
   // Closing the window (as when Switch To restarts with another configuration)
   // must discard any deferred failure without flashing a dialog.
@@ -2653,7 +3556,7 @@ bool OperatingBandApplicationTestController::hopping ()
   window_->ui->cb40mFT4->setChecked (true);
   window_->ui->pbBandHopping->setChecked (true);
   window_->bandHopping (true);
-  if (!waitUntil ([&] {
+  if (!waitForFrequency ([&] {
     auto const state = window_->m_operatingFrequency.snapshot ();
     return window_->m_mode == "FT4" && state.rx == 7047500 && !state.pendingRx && !state.pendingTx;
   }, "The FT8-to-FT4 hop did not establish its target mode and frequency.")) return false;
@@ -2670,7 +3573,7 @@ bool OperatingBandApplicationTestController::hopping ()
   window_->ui->sbQRG1->setValue (14123);
   window_->ui->pbBandHopping->setChecked (true);
   window_->bandHopping (true);
-  if (!waitUntil ([&] {
+  if (!waitForFrequency ([&] {
     auto const state = window_->m_operatingFrequency.snapshot ();
     return window_->m_mode == "FT8" && state.rx == 14123000 && !state.pendingRx && !state.pendingTx;
   }, "The custom-frequency hop did not leave Echo at its requested frequency.")) return false;

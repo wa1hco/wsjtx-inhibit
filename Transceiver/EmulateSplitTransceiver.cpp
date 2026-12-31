@@ -34,6 +34,12 @@ EmulateSplitTransceiver::EmulateSplitTransceiver (logger_type * logger,
   connect (wrapped_.get (), &Transceiver::continuousReceiveDrained,
            this, &Transceiver::continuousReceiveDrained);
   connect (wrapped_.get (), &Transceiver::tci_mod_active, this, &Transceiver::tci_mod_active);
+  connect (wrapped_.get (), &Transceiver::receiveStatus, this, &Transceiver::receiveStatus);
+  connect (wrapped_.get (), &Transceiver::keyDownRefused, this, &Transceiver::keyDownRefused);
+  connect (wrapped_.get (), &Transceiver::tunerUnavailable, this, &Transceiver::tunerUnavailable);
+  connect (wrapped_.get (), &Transceiver::tunerRefused, this, &Transceiver::tunerRefused);
+  connect (wrapped_.get (), &Transceiver::antennasReported, this, &Transceiver::antennasReported);
+  connect (wrapped_.get (), &Transceiver::iqSpectrum, this, &Transceiver::iqSpectrum);
   connect (wrapped_.get (), &Transceiver::txSourceCommitted, this, &Transceiver::txSourceCommitted);
   connect (wrapped_.get (), &Transceiver::rawTxPlayoutSnapshot, this, &Transceiver::rawTxPlayoutSnapshot);
   connect (wrapped_.get (), &Transceiver::finished, this, &Transceiver::finished);
@@ -113,10 +119,16 @@ void EmulateSplitTransceiver::set (TransceiverState const& s, unsigned sequence_
 
 void EmulateSplitTransceiver::handle_frequency_result (RigFrequency::Result const& result)
 {
-  if (result.outcome == RigFrequency::Outcome::Established
-      && result.basis != RigFrequency::Basis::Emulated
-      && RigFrequency::same_operation (result.request, physical_request_))
-    physical_path_ = result.request.path;
+  if (RigFrequency::same_operation (result.request, physical_request_))
+    {
+      if (result.outcome == RigFrequency::Outcome::Established
+          && result.basis != RigFrequency::Basis::Emulated)
+        physical_path_ = result.request.path;
+      else if (result.refused)
+        // A refused QSY can supersede the RX restore after key-up. No tagged
+        // confirmation will follow, so let fresh dial readback resolve the path.
+        physical_request_ = {};
+    }
   Q_EMIT frequency_result (result);
 }
 

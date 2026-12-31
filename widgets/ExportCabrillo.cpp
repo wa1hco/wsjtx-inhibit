@@ -1,25 +1,27 @@
 #include "ExportCabrillo.h"
+#include "WindowGeometryGuard.hpp"
 
 #include <QApplication>
+#include <QFile>
 #include <QFileDialog>
+#include <QTextStream>
 
 #include "Theme.hpp"
 #include <QDir>
 #include <QDebug>
 
 #include "SettingsGroup.hpp"
-#include "Configuration.hpp"
 #include "MessageBox.hpp"
 #include "models/CabrilloLog.hpp"
 
 #include "ui_ExportCabrillo.h"
 #include "moc_ExportCabrillo.cpp"
 
-ExportCabrillo::ExportCabrillo (QSettings * settings, Configuration const * configuration
+ExportCabrillo::ExportCabrillo (QSettings * settings, QDir const& writeable_data_dir
                                 , CabrilloLog const * log, QWidget * parent)
   : QDialog {parent},
     settings_ {settings},
-    configuration_ {configuration},
+    writeable_data_dir_ {writeable_data_dir},
     log_ {log},
     ui {new Ui::ExportCabrillo}
 {
@@ -37,7 +39,7 @@ ExportCabrillo::~ExportCabrillo ()
 void ExportCabrillo::read_settings ()
 {
   SettingsGroup group {settings_, "ExportCabrillo"};
-  restoreGeometry (settings_->value("window/geometry").toByteArray());
+  WindowGeometryGuard::restore (*this, settings_->value("window/geometry").toByteArray());
   ui->location_line_edit->setText(settings_->value("Location").toString());
   ui->contest_line_edit->setText(settings_->value("Contest").toString());
   ui->call_line_edit->setText(settings_->value("Callsign").toString());
@@ -78,7 +80,7 @@ void ExportCabrillo::save_log ()
 {
   auto fname = QFileDialog::getSaveFileName (this
                                              , tr ("Save Log File")
-                                             , configuration_->writeable_data_dir ().absolutePath ()
+                                             , writeable_data_dir_.absolutePath ()
                                              , tr ("Cabrillo Log (*.cbr)"), nullptr, Theme::fileDialogOptions ());
   if (fname.size ())
     {

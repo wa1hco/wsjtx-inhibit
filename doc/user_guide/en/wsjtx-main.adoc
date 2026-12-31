@@ -110,7 +110,7 @@ include::settings-frequencies.adoc[]
 include::settings-colors.adoc[]
 
 [[DECODE_RULES]]
-=== Colors & Alerts
+=== Colors, Alerts & Filters
 include::settings-decode-rules.adoc[]
 
 [[ADVANCED]]
@@ -248,6 +248,10 @@ include::protocols.adoc[]
 [[ASTRODATA]]
 == Astronomical Data
 include::astro_data.adoc[]
+
+[[RADIO_IQ]]
+== Radio IQ Spectrum (FlexRadio - Experimental)
+include::radio-iq.adoc[]
 
 [[UTIL]]
 == Utility Programs

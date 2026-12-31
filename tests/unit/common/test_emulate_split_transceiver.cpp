@@ -72,6 +72,8 @@ public:
   { Q_EMIT frequency_observation (evidence); }
   void send_mode (ModeStatus const& status, unsigned sequence)
   { Q_EMIT mode_status (status, sequence); }
+  void send_antennas (int rx, int tx) { Q_EMIT antennasReported (rx, tx); }
+  void send_spectrum (IqSpectrumRow const& row) { Q_EMIT iqSpectrum (row); }
 
   TransceiverState last_state;
   unsigned last_sequence_number {0};
@@ -147,6 +149,64 @@ private:
     QCOMPARE (observations.last ().path, Path::Tx);
     fake->send_observation ({1, 7, Path::Rx, state.frequency () + 1000, Basis::Readback, {}});
     QCOMPARE (observations.last ().path, Path::Rx);
+  }
+
+  Q_SLOT void refusedBandChangeDuringRxRestore ()
+  {
+    using namespace RigFrequency;
+    auto * fake = new FakeTransceiver;
+    EmulateSplitTransceiver transceiver {nullptr, std::unique_ptr<Transceiver> {fake}};
+    QVector<Evidence> observations;
+    connect (&transceiver, &Transceiver::frequency_observation, this,
+             [&] (Evidence const& report) { observations.append (report); });
+    Request const rx {1, 1, Path::Rx, 145600000};
+    Request const tx {1, 2, Path::Tx, 145599000};
+    Transceiver::TransceiverState state;
+    state.online (true);
+    state.split (true);
+    state.frequency (rx.target);
+    state.tx_frequency (tx.target);
+    state.frequency_request (rx);
+    state.frequency_request (tx);
+    transceiver.set (state, 1);
+    fake->send_result ({rx, Outcome::Established, Basis::Readback, rx.target});
+
+    state.frequency_request (Path::Rx, {});
+    state.frequency_request (Path::Tx, {});
+    state.rx_frequency_command (false);
+    state.tx_frequency_command (false);
+    state.ptt (true);
+    transceiver.set (state, 2);
+    state.ptt (false);
+    transceiver.set (state, 3);
+    QVERIFY (same_operation (fake->last_state.frequency_request (Path::Rx), rx));
+
+    // The radio restored RX, but a band change superseded its pending readback.
+    Request const band {1, 3, Path::Rx, 432065000};
+    state.rx_frequency_command (true);
+    state.frequency (band.target);
+    state.frequency_request (band);
+    transceiver.set (state, 4);
+    Result refusal {band, Outcome::Deferred, Basis::Retained, rx.target};
+    refusal.refused = true;
+    fake->send_result (refusal);
+    fake->send_observation ({1, 1, Path::Rx, tx.target, Basis::Readback, {}});
+    fake->send_observation ({1, 2, Path::Rx, rx.target, Basis::Readback, {}});
+    QCOMPARE (observations.size (), 2);
+    QCOMPARE (observations.at (0).path, Path::Tx);
+    QCOMPARE (observations.at (1).path, Path::Rx);
+
+    // A late refusal must not detach the next keyed dial from its TX request.
+    state.rx_frequency_command (false);
+    state.frequency_request (Path::Rx, {});
+    state.ptt (true);
+    transceiver.set (state, 5);
+    QVERIFY (same_operation (fake->last_state.frequency_request (Path::Rx), tx));
+    fake->send_result (refusal);
+    fake->send_result ({tx, Outcome::Established, Basis::Readback, tx.target});
+    fake->send_observation ({1, 3, Path::Rx, tx.target + 100, Basis::Readback, {}});
+    QCOMPARE (observations.size (), 3);
+    QCOMPARE (observations.last ().path, Path::Tx);
   }
 
   Q_SLOT void untaggedKeyDownRequiresDialEvidence_data ()
@@ -452,6 +512,41 @@ private:
     QCOMPARE (observed, ReceiveAudio {block});
   }
 
+  Q_SLOT void forwardsReportedAntennas ()
+  {
+    auto * fake = new FakeTransceiver;
+    EmulateSplitTransceiver transceiver {nullptr, std::unique_ptr<Transceiver> {fake}};
+    QVector<QPair<int, int>> reports;
+    connect (&transceiver, &Transceiver::antennasReported,
+             this, [&reports] (int rx, int tx) { reports.append ({rx, tx}); });
+
+    fake->send_antennas (2, 3);
+
+    QCOMPARE (reports.size (), 1);
+    QCOMPARE (reports.first ().first, 2);
+    QCOMPARE (reports.first ().second, 3);
+  }
+
+  Q_SLOT void forwardsIqSpectrumRows ()
+  {
+    auto * fake = new FakeTransceiver;
+    EmulateSplitTransceiver transceiver {nullptr, std::unique_ptr<Transceiver> {fake}};
+    QVector<IqSpectrumRow> rows;
+    connect (&transceiver, &Transceiver::iqSpectrum,
+             this, [&rows] (IqSpectrumRow const& row) { rows.append (row); });
+    IqSpectrumRow row;
+    row.centre_hz = 3572000.0;
+    row.bin_hz = 23.4375;
+    row.db = {-90.0f, -60.0f, -30.0f};
+
+    fake->send_spectrum (row);
+
+    QCOMPARE (rows.size (), 1);
+    QCOMPARE (rows.first ().centre_hz, 3572000.0);
+    QCOMPARE (rows.first ().bin_hz, 23.4375);
+    QCOMPARE (rows.first ().db, row.db);
+  }
+
   Q_SLOT void fakeSplitDoesNotPublishTransientTxDialAsRxDial ()
   {
     auto * raw_fake = new FakeTransceiver;
@@ -719,5 +814,5 @@ private:
   }
 };
 
-QTEST_MAIN (TestEmulateSplitTransceiver)
+QTEST_GUILESS_MAIN (TestEmulateSplitTransceiver)
 #include "test_emulate_split_transceiver.moc"

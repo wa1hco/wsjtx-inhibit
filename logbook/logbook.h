@@ -12,13 +12,14 @@
 
 #include "WorkedBefore.hpp"
 #include "SpecialOperatingActivity.hpp"
+#include "models/FoxLog.hpp"
 
-class Configuration;
+class Bands;
+class HistorySettingsStore;
 class QByteArray;
 class QDateTime;
 class CabrilloLog;
 class Multiplier;
-class FoxLog;
 
 class LogBook final
   : public QObject
@@ -26,7 +27,9 @@ class LogBook final
   Q_OBJECT
 
 public:
-  LogBook (Configuration const *);
+  explicit LogBook (HistorySettingsStore const * history_settings,
+                    Bands const * bands = nullptr,
+                    FoxLog::StationIdentityProvider station_identity = {});
   ~LogBook ();
   QString const& path () const {return worked_before_.path ();}
   QString const& load_status () const {return worked_before_.load_status ();}
@@ -68,13 +71,16 @@ public:
 
   Q_SIGNAL void finished_loading (int worked_before_record_count, QString const cty_version, QString const& error) const;
   Q_SIGNAL void loading_started () const;
+  Q_SIGNAL void adif_status (QString const& message, QString const& details) const;
 
   CabrilloLog * contest_log ();
   Multiplier const * multiplier () const;
   FoxLog * fox_log ();
 
 private:
-  Configuration const * config_;
+  HistorySettingsStore const * history_settings_;
+  Bands const * bands_;
+  FoxLog::StationIdentityProvider station_identity_;
   WorkedBefore worked_before_;
   QScopedPointer<CabrilloLog> contest_log_;
   QScopedPointer<Multiplier> mutable multiplier_;

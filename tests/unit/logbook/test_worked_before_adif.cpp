@@ -1,11 +1,9 @@
 #include "wsjtx_config.h"
 #include <QtTest>
+#include <QLockFile>
+#include <QSettings>
 #include <QTemporaryDir>
-#include <QStandardPaths>
 #include <QThreadPool>
-#include <QCheckBox>
-#include <QComboBox>
-#include <QMessageBox>
 #include <QTimer>
 #include <memory>
 #include <atomic>
@@ -13,15 +11,12 @@
 #include <QSemaphore>
 #include <QRunnable>
 
-#include "Configuration.cpp"
+#include "DataDirectories.hpp"
+#include "logbook/HistorySettings.hpp"
 #include "logbook/WorkedBefore.hpp"
 #include "logbook/AdifQso.hpp"
 #include "DecodeRules.hpp"
 #include "logbook/logbook.h"
-#include "widgets/itoneAndicw.h"
-
-int volatile itone[MAX_NUM_SYMBOLS] {};
-float gran () {return 0;}
 
 namespace
 {
@@ -53,11 +48,10 @@ class TestWorkedBeforeAdif final : public QObject
   Q_OBJECT
 
   QTemporaryDir settings_dir_;
-  QNetworkAccessManager network_;
-  std::unique_ptr<QSettings> settings_;
-  std::unique_ptr<Configuration> configuration_;
-  std::unique_ptr<QSettings> supplemental_settings_;
-  std::unique_ptr<Configuration> supplemental_configuration_;
+  QTemporaryDir data_dir_;
+  DataDirectories data_directories_;
+  std::unique_ptr<HistorySettingsStore> configuration_;
+  std::unique_ptr<HistorySettingsStore> supplemental_configuration_;
 
 private Q_SLOTS:
   void initTestCase ();
@@ -104,6 +98,11 @@ private Q_SLOTS:
   void a_relative_log_path_is_made_absolute ();
   void own_appends_do_not_trigger_a_rescan ();
   void history_source_changes_are_picked_up ();
+  void locked_log_preserves_qsos_across_restart ();
+  void locked_erase_preserves_file_and_history ();
+  void unavailable_log_retries_only_its_own_contacts ();
+  void interrupted_retry_requires_review ();
+  void failed_local_save_is_reported ();
   void concurrent_appends_stay_whole_records ();
   void chosen_log_location_receives_new_qsos ();
   void external_appends_publish_domain_history_on_custom_log ();
@@ -118,18 +117,18 @@ private Q_SLOTS:
   void domain_history_partial_sources_prove_only_positive_results ();
   void domain_history_requires_explicit_in_scope_lotw_evidence ();
   void domain_history_lotw_keeps_incomplete_coverage_unknown ();
+  void history_settings_store_persists_and_separates_source_from_view_changes ();
 
 private:
   QString data_directory () const;
   bool wait_for_load (WorkedBefore& worked_before, int& record_count, QString& error);
   bool write_data_file (QString const& name, QByteArray const& contents);
   bool write_country_views ();
-  bool set_wae_enabled (Configuration const&, QWidget& parent, bool enabled);
 };
 
 QString TestWorkedBeforeAdif::data_directory () const
 {
-  return QStandardPaths::writableLocation (QStandardPaths::AppLocalDataLocation);
+  return data_dir_.path ();
 }
 
 bool TestWorkedBeforeAdif::write_data_file (QString const& name, QByteArray const& contents)
@@ -146,62 +145,27 @@ bool TestWorkedBeforeAdif::write_country_views ()
     "WAE Only:15:28:EU:42:-21:-1:*Z6\nZ6;\n"});
 }
 
-bool TestWorkedBeforeAdif::set_wae_enabled (Configuration const& configuration, QWidget& parent, bool enabled)
-{
-  QDialog * dialog {};
-  for (auto * candidate : parent.findChildren<QDialog *> ())
-    {
-      if (candidate->findChild<QCheckBox *> ("include_WAE_check_box"))
-        {
-          dialog = candidate;
-          break;
-        }
-    }
-  if (!dialog) return false;
-  dialog->findChild<QCheckBox *> ("include_WAE_check_box")->setChecked (enabled);
-  auto ensure_option = [dialog] (char const * object_name, char const * option) {
-    if (auto * combo = dialog->findChild<QComboBox *> (object_name);
-        combo && combo->currentIndex () < 0) combo->addItem (option);
-  };
-  ensure_option ("sound_input_combo_box", "Test input");
-  ensure_option ("sound_input_channel_combo_box", "Mono");
-  ensure_option ("sound_output_combo_box", "Test output");
-  QTimer dismiss_message;
-  dismiss_message.setSingleShot (true);
-  connect (&dismiss_message, &QTimer::timeout, [&parent] {
-    for (auto * message : parent.findChildren<QMessageBox *> ()) message->accept ();
-  });
-  dismiss_message.start (1000);
-  auto const invoked = QMetaObject::invokeMethod (dialog, "accept", Qt::DirectConnection);
-  return invoked && configuration.include_WAE_entities () == enabled;
-}
-
 void TestWorkedBeforeAdif::initTestCase ()
 {
-  register_types ();
-  QStandardPaths::setTestModeEnabled (true);
-  QCoreApplication::setOrganizationName ("WSJT-X");
-  QCoreApplication::setApplicationName ("test_worked_before_adif");
   QVERIFY (settings_dir_.isValid ());
-
-  QVERIFY (QDir {}.mkpath (data_directory ()));
+  QVERIFY (data_dir_.isValid ());
+  data_directories_ = {QDir {data_dir_.path ()}, QDir {data_dir_.path ()}};
   QVERIFY (write_data_file ("cty.dat", QByteArray {"Test Entity:5:8:NA:37:-96:-5:K\nK,W;\n"}));
-  settings_.reset (new QSettings {settings_dir_.filePath ("settings.ini"), QSettings::IniFormat});
-  settings_->clear ();
-  configuration_.reset (new Configuration {&network_, QDir {settings_dir_.path ()}, settings_.get (), nullptr});
-  supplemental_settings_.reset (new QSettings {settings_dir_.filePath ("supplemental-settings.ini"), QSettings::IniFormat});
-  supplemental_settings_->clear ();
-  supplemental_settings_->setValue ("Configuration/SupplementalHistoryFiles", QStringList {settings_dir_.filePath ("station.adi")});
-  supplemental_configuration_.reset (new Configuration {&network_, QDir {settings_dir_.path ()}, supplemental_settings_.get (), nullptr});
+  QSettings settings {settings_dir_.filePath ("settings.ini"), QSettings::IniFormat};
+  settings.clear ();
+  configuration_.reset (new HistorySettingsStore);
+  configuration_->load (settings, data_directories_);
+  QSettings supplemental_settings {settings_dir_.filePath ("supplemental-settings.ini"), QSettings::IniFormat};
+  supplemental_settings.clear ();
+  supplemental_settings.setValue ("Configuration/SupplementalHistoryFiles", QStringList {settings_dir_.filePath ("station.adi")});
+  supplemental_configuration_.reset (new HistorySettingsStore);
+  supplemental_configuration_->load (supplemental_settings, data_directories_);
 }
 
 void TestWorkedBeforeAdif::cleanupTestCase ()
 {
   supplemental_configuration_.reset ();
   configuration_.reset ();
-  supplemental_settings_.reset ();
-  settings_.reset ();
-  QVERIFY (QDir {data_directory ()}.removeRecursively ());
 }
 
 void TestWorkedBeforeAdif::init ()
@@ -524,8 +488,8 @@ void TestWorkedBeforeAdif::suspect_length_recovery_tradeoffs ()
   QFETCH (QByteArray, adif);
   QFETCH (int, expected_contacts);
   adif += "<CALL:5>N2AAA<BAND:3>40M<MODE:3>FT4<GRIDSQUARE:4>EM00<EOR>";
-  AD1CCty prefixes {configuration_.get ()};
-  prefixes.reload (configuration_.get ());
+  AD1CCty prefixes {data_directories_};
+  prefixes.reload (data_directories_);
   std::atomic_bool const stop {false};
   auto result = loader ("fixture.adi", &prefixes, 0, stop, &adif);
 
@@ -650,8 +614,8 @@ void TestWorkedBeforeAdif::recovers_damaged_records ()
 
 void TestWorkedBeforeAdif::recovery_reports_partial_contacts_and_continues ()
 {
-  AD1CCty prefixes {configuration_.get ()};
-  prefixes.reload (configuration_.get ());
+  AD1CCty prefixes {data_directories_};
+  prefixes.reload (data_directories_);
   std::atomic_bool const stop {false};
   QByteArray good {"<CALL:5>K1ABC<BAND:3>20M<MODE:3>FT8<EOR>\r\n"};
   QByteArray bad {"<CALL:5>W1XYZ<BAND:bad>40M<MODE:3>FT4<EOR>\r\n"};
@@ -742,8 +706,8 @@ void TestWorkedBeforeAdif::recovery_reports_partial_contacts_and_continues ()
 
 void TestWorkedBeforeAdif::unused_field_endpoint_inside_used_value ()
 {
-  AD1CCty prefixes {configuration_.get ()};
-  prefixes.reload (configuration_.get ());
+  AD1CCty prefixes {data_directories_};
+  prefixes.reload (data_directories_);
   std::atomic_bool const stop {false};
   for (int padding : {0, 64 * 1024 - 39, 64 * 1024 - 41})
     {
@@ -788,8 +752,8 @@ void TestWorkedBeforeAdif::unused_field_endpoint_inside_used_value ()
 
 void TestWorkedBeforeAdif::unicode_embedded_eor_retains_following_fields ()
 {
-  AD1CCty prefixes {configuration_.get ()};
-  prefixes.reload (configuration_.get ());
+  AD1CCty prefixes {data_directories_};
+  prefixes.reload (data_directories_);
   std::atomic_bool const stop {false};
   for (int length : {8, 9})
     {
@@ -821,8 +785,8 @@ void TestWorkedBeforeAdif::unicode_embedded_eor_retains_following_fields ()
 
 void TestWorkedBeforeAdif::unicode_recovery_prefers_bytes_across_read_chunks ()
 {
-  AD1CCty prefixes {configuration_.get ()};
-  prefixes.reload (configuration_.get ());
+  AD1CCty prefixes {data_directories_};
+  prefixes.reload (data_directories_);
   std::atomic_bool const stop {false};
   QString const candidate = QString {"<CALL:5>W1XYZ<BAND:3>20M<MODE:3>FT8<COMMENT:10>"}
     + QString (5, QChar {0x00e9}) + "<EOR>";
@@ -1190,13 +1154,11 @@ void TestWorkedBeforeAdif::logbook_changes_country_view_without_rescanning ()
   QVERIFY (write_data_file ("wsjtx_log.adi", QByteArray {
     "<CALL:6>2M0BDR<BAND:3>20M<MODE:3>FT8<EOR>\n"
     "<CALL:5>Z61AA<BAND:3>20M<MODE:3>FT8<EOR>\n"}));
-  QSettings settings {settings_dir_.filePath ("wae-settings.ini"), QSettings::IniFormat};
-  settings.clear ();
-  QWidget parent;
-  Configuration configuration {&network_, QDir {settings_dir_.path ()}, &settings, nullptr, &parent};
-  LogBook logbook {&configuration};
+  HistorySettingsStore history_settings {data_directories_};
+  LogBook logbook {&history_settings};
   QSignalSpy finished {&logbook, &LogBook::finished_loading};
   QSignalSpy started {&logbook, &LogBook::loading_started};
+  QSignalSpy sources_changed {&history_settings, &HistorySettingsStore::sources_changed};
   QVERIFY (finished.count () >= 1 || finished.wait (5000));
   QCOMPARE (finished.count (), 1);
   auto country_worked = [&] (QString const& call) {
@@ -1205,17 +1167,23 @@ void TestWorkedBeforeAdif::logbook_changes_country_view_without_rescanning ()
                    call_b4, country_b4, grid_b4, continent_b4, cq_b4, itu_b4, "20M");
     return country_b4;
   };
-  QVERIFY (!configuration.include_WAE_entities ());
+  auto set_wae = [&] (bool enabled) {
+    auto next = history_settings.settings ();
+    next.include_WAE_entities = enabled;
+    return !history_settings.commit (std::move (next)) && history_settings.include_WAE_entities () == enabled;
+  };
+  QVERIFY (!history_settings.include_WAE_entities ());
   QVERIFY (country_worked ("GM4ABC"));
   QVERIFY (country_worked ("G0FBJ"));
   QVERIFY (country_worked ("Z62BB"));
-  QVERIFY (set_wae_enabled (configuration, parent, true));
+  QVERIFY (set_wae (true));
   QVERIFY (!country_worked ("GM4ABC"));
   QVERIFY (country_worked ("G0FBJ"));
   QVERIFY (country_worked ("Z62BB"));
-  QVERIFY (set_wae_enabled (configuration, parent, false));
+  QVERIFY (set_wae (false));
   QVERIFY (country_worked ("GM4ABC"));
   QVERIFY (country_worked ("Z62BB"));
+  QCOMPARE (sources_changed.count (), 0);
   QCOMPARE (started.count (), 0);
   QCOMPARE (finished.count (), 1);
 }
@@ -1278,8 +1246,8 @@ void TestWorkedBeforeAdif::cancels_worker_without_partial_results ()
       QVERIFY (QDir {}.mkpath (tree.filePath ("nested")));
       folders.append ({tree.path (), true});
     }
-  AD1CCty prefixes {configuration_.get ()};
-  prefixes.reload (configuration_.get ());
+  AD1CCty prefixes {data_directories_};
+  prefixes.reload (data_directories_);
   std::atomic_bool stop {false};
   int matching_checks {0};
   int checks_after_stop {0};
@@ -1786,11 +1754,143 @@ void TestWorkedBeforeAdif::a_relative_log_path_is_made_absolute ()
   QVERIFY (dir.isValid ());
   QSettings settings {dir.filePath ("relative.ini"), QSettings::IniFormat};
   settings.setValue ("Configuration/AdifLogFile", "some/where/../our_relative_log.adi");
-  Configuration configuration {&network_, QDir {dir.path ()}, &settings, nullptr};
+  HistorySettingsStore history_settings;
+  history_settings.load (settings, data_directories_);
   // relative to the data directory, so instances started from different folders agree
-  auto const expected = QDir::cleanPath (configuration.writeable_data_dir ().absoluteFilePath ("some/where/../our_relative_log.adi"));
-  QCOMPARE (configuration.adif_log_file_path (), expected);
-  QVERIFY (QFileInfo {configuration.adif_log_file_path ()}.isAbsolute ());
+  auto const expected = QDir::cleanPath (history_settings.writeable_data_dir ().absoluteFilePath ("some/where/../our_relative_log.adi"));
+  QCOMPARE (history_settings.adif_log_file_path (), expected);
+  QVERIFY (QFileInfo {history_settings.adif_log_file_path ()}.isAbsolute ());
+}
+
+void TestWorkedBeforeAdif::locked_log_preserves_qsos_across_restart ()
+{
+  auto const path = configuration_->adif_log_file_path ();
+  QLockFile owner {path + ".lock"};
+  QVERIFY (owner.tryLock ());
+  auto const record = shared_log_record ("K1ABC") + QStringLiteral (" <comment:5>café!").toUtf8 ();
+  {
+    WorkedBefore writer {configuration_.get ()};
+    QSignalSpy status {&writer, &WorkedBefore::adif_status};
+    QVERIFY (writer.add ("K1ABC", "FN42", "20m", "FT8", record));
+    QCOMPARE (status.count (), 1);
+    QVERIFY (status.first ().at (1).toString ().isEmpty ());
+    QVERIFY (!QFile::exists (path));
+    QVERIFY (writer.call_worked ("K1ABC", "FT8", "20M"));
+  }
+
+  WorkedBefore restarted {configuration_.get ()};
+  restarted.set_source_poll_interval (0);
+  QSignalSpy loaded {&restarted, &WorkedBefore::finished_loading};
+  QTRY_VERIFY_WITH_TIMEOUT (!loaded.isEmpty (), 5000);
+  QVERIFY (restarted.call_worked ("K1ABC", "FT8", "20M"));
+  QVERIFY (!QFile::exists (path));
+  owner.unlock ();
+  QVERIFY (!restarted.erase_log ());
+  loaded.clear ();
+  restarted.set_source_poll_interval (50);
+  QTRY_VERIFY_WITH_TIMEOUT (!loaded.isEmpty (), 5000);
+  QVERIFY (restarted.call_worked ("K1ABC", "FT8", "20M"));
+  QVERIFY (add_qso (restarted, "W1XYZ"));
+  QFile log {path};
+  QVERIFY (log.open (QIODevice::ReadOnly));
+  auto const bytes = log.readAll ();
+  QCOMPARE (bytes.count ("<eoh>"), 1);
+  QCOMPARE (bytes.count (record + " <eor>"), 1);
+  QCOMPARE (bytes.count ("<eor>"), 2);
+  log.close ();
+  QVERIFY (restarted.erase_log ());
+}
+
+void TestWorkedBeforeAdif::locked_erase_preserves_file_and_history ()
+{
+  WorkedBefore writer {configuration_.get ()};
+  QVERIFY (add_qso (writer, "K1ABC"));
+  QLockFile owner {writer.path () + ".lock"};
+  QVERIFY (owner.tryLock ());
+  QVERIFY (!writer.erase_log ());
+  QVERIFY (QFile::exists (writer.path ()));
+  QVERIFY (writer.call_worked ("K1ABC", "FT8", "20M"));
+  owner.unlock ();
+  QVERIFY (writer.erase_log ());
+  QTRY_VERIFY_WITH_TIMEOUT (!writer.call_worked ("K1ABC", "FT8", "20M"), 5000);
+}
+
+void TestWorkedBeforeAdif::unavailable_log_retries_only_its_own_contacts ()
+{
+  QTemporaryDir dir;
+  QVERIFY (dir.isValid ());
+  auto const path = dir.filePath ("shared.adi");
+  QVERIFY (QDir {}.mkdir (path)); // The sibling lock is available, the log cannot be opened.
+  AdifLog log {path, QDir {dir.path ()}};
+  auto const first = shared_log_record ("K1ABC");
+  auto const second = shared_log_record ("W1XYZ");
+  QCOMPARE (log.append (first).state, AdifLog::Append::Pending);
+  QVERIFY (!log.retry ());
+  QCOMPARE (log.append (second).state, AdifLog::Append::Pending);
+  QCOMPARE (log.pending ().size (), 2);
+  QVERIFY (log.for_review ().isEmpty ());
+
+  auto const other = dir.filePath ("other.adi");
+  AdifLog selected {other, QDir {dir.path ()}};
+  QVERIFY (selected.pending ().isEmpty ());
+  QCOMPARE (selected.append (shared_log_record ("N2AAA")).state, AdifLog::Append::Written);
+  QCOMPARE (log.pending ().size (), 2);
+  QVERIFY (QDir {}.rmdir (path));
+  QVERIFY (log.retry ());
+  QVERIFY (log.pending ().isEmpty ());
+  QVERIFY (log.for_review ().isEmpty ());
+  QFile restored {path};
+  QVERIFY (restored.open (QIODevice::ReadOnly));
+  auto const bytes = restored.readAll ();
+  QCOMPARE (bytes.count ("<eoh>"), 1);
+  QCOMPARE (bytes.count (first + " <eor>"), 1);
+  QCOMPARE (bytes.count (second + " <eor>"), 1);
+  QCOMPARE (bytes.count ("<eor>"), 2);
+}
+
+void TestWorkedBeforeAdif::interrupted_retry_requires_review ()
+{
+  auto const path = configuration_->adif_log_file_path ();
+  AdifLog log {path, configuration_->writeable_data_dir ()};
+  QVERIFY (QDir {}.mkdir (path));
+  auto const record = shared_log_record ("K1ABC");
+  QCOMPARE (log.append (record).state, AdifLog::Append::Pending);
+  QCOMPARE (log.pending ().size (), 1);
+  auto const pending = log.pending ().first ();
+  auto const review = pending + ".review";
+  QVERIFY (QFile::rename (pending, review));
+  QVERIFY (QDir {}.rmdir (path));
+  // Simulate a shutdown after the append succeeded but before the copy was removed.
+  QCOMPARE (log.append (record).state, AdifLog::Append::Written);
+  WorkedBefore restarted {configuration_.get ()};
+  QSignalSpy warning {&restarted, &WorkedBefore::adif_status};
+  QTRY_COMPARE_WITH_TIMEOUT (warning.count (), 1, 5000);
+  QVERIFY (warning.first ().at (1).toString ().contains (QDir::toNativeSeparators (review)));
+  QVERIFY (!restarted.erase_log ());
+  QVERIFY (log.pending ().isEmpty ());
+  QVERIFY (log.retry ());
+  QFile file {path};
+  QVERIFY (file.open (QIODevice::ReadOnly));
+  QCOMPARE (file.readAll ().count (record + " <eor>"), 1);
+  file.close ();
+  QVERIFY (QFile::remove (review));
+  QVERIFY (restarted.erase_log ());
+}
+
+void TestWorkedBeforeAdif::failed_local_save_is_reported ()
+{
+  QTemporaryDir dir;
+  QVERIFY (dir.isValid ());
+  auto const path = dir.filePath ("shared.adi");
+  QVERIFY (QDir {}.mkdir (path));
+  QFile blocker {dir.filePath ("pending-adif")};
+  QVERIFY (blocker.open (QIODevice::WriteOnly));
+  blocker.close ();
+  AdifLog log {path, QDir {dir.path ()}};
+  QCOMPARE (log.append (shared_log_record ("K1ABC")).state, AdifLog::Append::Failed);
+  QVERIFY (log.pending ().isEmpty ());
+  QVERIFY (QDir {}.rmdir (path));
+  QCOMPARE (log.append (shared_log_record ("W1XYZ")).state, AdifLog::Append::Written);
 }
 
 void TestWorkedBeforeAdif::concurrent_appends_stay_whole_records ()
@@ -1848,12 +1948,13 @@ void TestWorkedBeforeAdif::chosen_log_location_receives_new_qsos ()
   QSettings settings {dir.filePath ("custom.ini"), QSettings::IniFormat};
   auto const custom = QDir::cleanPath (dir.filePath ("shared/our_log.adi"));
   settings.setValue ("Configuration/AdifLogFile", custom);
-  Configuration configuration {&network_, QDir {dir.path ()}, &settings, nullptr};
-  QCOMPARE (configuration.adif_log_file_path (), custom);
+  HistorySettingsStore history_settings;
+  history_settings.load (settings, data_directories_);
+  QCOMPARE (history_settings.adif_log_file_path (), custom);
   QCOMPARE (configuration_->adif_log_file_path (),
             QDir {data_directory ()}.filePath ("wsjtx_log.adi"));
 
-  WorkedBefore worked_before {&configuration};
+  WorkedBefore worked_before {&history_settings};
   QSignalSpy loaded {&worked_before, &WorkedBefore::finished_loading};
   QTRY_VERIFY_WITH_TIMEOUT (!loaded.isEmpty (), 5000);
   QCOMPARE (worked_before.path (), custom);
@@ -1873,8 +1974,9 @@ void TestWorkedBeforeAdif::external_appends_publish_domain_history_on_custom_log
   QSettings settings {directory.filePath ("external.ini"), QSettings::IniFormat};
   auto const custom = QDir::cleanPath (directory.filePath ("shared/external.adi"));
   settings.setValue ("Configuration/AdifLogFile", custom);
-  Configuration configuration {&network_, QDir {directory.path ()}, &settings, nullptr};
-  WorkedBefore worked {&configuration};
+  HistorySettingsStore history_settings;
+  history_settings.load (settings, data_directories_);
+  WorkedBefore worked {&history_settings};
   worked.set_source_poll_interval (0);
   QSignalSpy loaded {&worked, &WorkedBefore::finished_loading};
   QTRY_COMPARE_WITH_TIMEOUT (loaded.count (), 1, 5000);
@@ -2443,6 +2545,87 @@ void TestWorkedBeforeAdif::domain_history_lotw_keeps_incomplete_coverage_unknown
   QVERIFY (!fact (partial).known_);
 }
 
-QTEST_MAIN (TestWorkedBeforeAdif)
+void TestWorkedBeforeAdif::history_settings_store_persists_and_separates_source_from_view_changes ()
+{
+  QTemporaryDir dir;
+  QVERIFY (dir.isValid ());
+  DataDirectories const dirs {QDir {dir.path ()}, QDir {dir.path ()}};
+  auto const custom_log = QDir::cleanPath (dir.filePath ("shared/custom.adi"));
+  auto const extra_file = QDir::cleanPath (dir.filePath ("extra.adi"));
+  auto const folder_a = QDir::cleanPath (dir.filePath ("exports"));
+  auto const folder_b = QDir::cleanPath (dir.filePath ("archive"));
+
+  HistorySettingsStore store {dirs};
+  QSignalSpy changed {&store, &HistorySettingsStore::sources_changed};
+
+  // Interpretation-only toggles commit without emitting sources_changed.
+  auto view_only = store.settings ();
+  view_only.highlight_by_mode = true;
+  view_only.highlight_only_fields = true;
+  view_only.include_WAE_entities = true;
+  QVERIFY (!store.commit (view_only));
+  QCOMPARE (changed.count (), 0);
+  QVERIFY (store.highlight_by_mode ());
+  QVERIFY (store.highlight_only_fields ());
+  QVERIFY (store.include_WAE_entities ());
+
+  // Source edits normalize duplicates, omit primary log, and emit once.
+  auto with_sources = store.settings ();
+  with_sources.adif_log_file = "shared/./custom.adi";
+  with_sources.supplemental_history_files = QStringList {extra_file, extra_file, custom_log};
+  with_sources.supplemental_history_folders = HistoryFolders {{folder_a, false}, {folder_a + "/.", true}, {folder_b, true}};
+  QVERIFY (store.commit (with_sources));
+  QCOMPARE (changed.count (), 1);
+  QCOMPARE (store.adif_log_file_path (), custom_log);
+  QCOMPARE (store.supplemental_history_files (), QStringList {extra_file});
+  QCOMPARE (store.supplemental_history_folders (), (HistoryFolders {{folder_a, false}, {folder_b, true}}));
+
+  // Identical re-commit does not emit again.
+  QVERIFY (!store.commit (with_sources));
+  QCOMPARE (changed.count (), 1);
+
+  // before_notify runs after committing normalized state and before sources_changed.
+  QStringList events;
+  QObject::connect (&store, &HistorySettingsStore::sources_changed, &store, [&] {
+    events.append ("notified:" + store.adif_log_file_path ());
+  });
+  auto default_log = store.settings ();
+  default_log.adif_log_file.clear ();
+  QVERIFY (store.commit (default_log, [&] {
+    events.append ("before:" + store.adif_log_file_path ());
+  }));
+  QCOMPARE (changed.count (), 2);
+  QCOMPARE (events, (QStringList {
+    "before:" + QDir::cleanPath (dir.filePath ("wsjtx_log.adi")),
+    "notified:" + QDir::cleanPath (dir.filePath ("wsjtx_log.adi"))}));
+
+  events.clear ();
+  auto toggle_view = store.settings ();
+  toggle_view.highlight_by_mode = false;
+  QVERIFY (!store.commit (toggle_view, [&] {
+    events.append (store.highlight_by_mode () ? "before:on" : "before:off");
+  }));
+  QCOMPARE (changed.count (), 2);
+  QCOMPARE (events, QStringList {"before:off"});
+
+  QVERIFY (store.commit (with_sources));
+  QCOMPARE (changed.count (), 3);
+
+  // Round-trip through QSettings under the Configuration group.
+  QSettings settings {dir.filePath ("history.ini"), QSettings::IniFormat};
+  store.save (settings);
+  settings.sync ();
+
+  HistorySettingsStore reloaded;
+  reloaded.load (settings, dirs);
+  QCOMPARE (reloaded.adif_log_file_path (), custom_log);
+  QCOMPARE (reloaded.supplemental_history_files (), QStringList {extra_file});
+  QCOMPARE (reloaded.supplemental_history_folders (), (HistoryFolders {{folder_a, false}, {folder_b, true}}));
+  QVERIFY (reloaded.highlight_by_mode ());
+  QVERIFY (reloaded.highlight_only_fields ());
+  QVERIFY (reloaded.include_WAE_entities ());
+}
+
+QTEST_GUILESS_MAIN (TestWorkedBeforeAdif)
 
 #include "test_worked_before_adif.moc"

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "BestSPApplicationTestController.hpp"
+#include "GuiTestTrace.hpp"
 
 #include <cstdlib>
 #include <algorithm>
@@ -20,6 +21,7 @@
 #include <QFileInfo>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QMenu>
 #include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QProcess>
@@ -30,12 +32,16 @@
 #include <QScopeGuard>
 #include <QSettings>
 #include <QStandardPaths>
+#include "ApplicationPaths.hpp"
+#include "tests/integration/GuiTestWorkspace.hpp"
 #include <QStatusBar>
 #include <QTextBlock>
 #include <QTextBrowser>
 #include <QTimer>
 #include <QTimerEvent>
+#include <QToolButton>
 #include <QTranslator>
+#include <QTreeWidget>
 #include <QVector>
 
 #include "Audio/AudioInputSource.hpp"
@@ -57,7 +63,6 @@ extern bool m_muted;
 extern bool pounce;
 extern bool wait_and_call;
 extern bool no_wait_and_call;
-extern QString ignoreList;
 extern bool programStart;
 
 namespace
@@ -214,21 +219,6 @@ void completeScriptedTestDecode (DecoderBackend * backend)
   static_cast<ScriptedDecoderBackend *> (backend)->complete ();
 }
 
-BestSPTestEnvironment::BestSPTestEnvironment ()
-  : settingsPath_ {QDir {QStandardPaths::writableLocation (QStandardPaths::ConfigLocation)}
-      .filePath (QCoreApplication::applicationName () + ".ini")}
-  , dataPath_ {QStandardPaths::writableLocation (QStandardPaths::AppLocalDataLocation)}
-{
-}
-
-BestSPTestEnvironment::~BestSPTestEnvironment ()
-{
-  if (QDir::isAbsolutePath (settingsPath_)) QFile::remove (settingsPath_);
-  if (QDir::isAbsolutePath (dataPath_)
-      && QFileInfo {dataPath_}.fileName () == QCoreApplication::applicationName ())
-    QDir {dataPath_}.removeRecursively ();
-}
-
 QString BestSPApplicationTestController::prepareSettings (QSettings * settings)
 {
   settings->clear ();
@@ -237,7 +227,11 @@ QString BestSPApplicationTestController::prepareSettings (QSettings * settings)
     {
       QSettings source {restart_source, QSettings::IniFormat};
       source.sync ();
+      if (source.status () != QSettings::NoError || source.allKeys ().isEmpty ())
+        return "Cannot read the saved restart profile.";
       for (auto const& key : source.allKeys ()) settings->setValue (key, source.value (key));
+      for (auto const& key : {"Configuration/SaveDir", "Configuration/AzElDir",
+                              "Configuration/AdifLogFile", "MRUdir"}) settings->remove (key);
     }
   else
     {
@@ -270,8 +264,12 @@ QString BestSPApplicationTestController::prepareSettings (QSettings * settings)
           settings->setValue ("Common/HideEU", true);
         }
     }
+  GuiTestTrace::phase ("seed.sync");
   settings->sync ();
-  QDir const data {QStandardPaths::writableLocation (QStandardPaths::AppLocalDataLocation)};
+  if (settings->status () != QSettings::NoError || QFileInfo::exists (settings->fileName () + ".lock"))
+    return "Cannot synchronize the isolated settings.";
+  GuiTestTrace::phase ("seed.synced");
+  QDir const data {ApplicationPaths::data ()};
   if (!QDir {}.mkpath (data.path ())) return "Cannot create isolated Best S+P data directory.";
   QFile countries {data.filePath ("cty.dat")};
   if (!countries.open (QIODevice::WriteOnly | QIODevice::Text)) return countries.errorString ();
@@ -303,6 +301,7 @@ BestSPApplicationTestController::BestSPApplicationTestController (
 
 void BestSPApplicationTestController::begin ()
 {
+  GuiTestTrace::phase ("controller.begin");
   window_->m_guiTimer.stop ();
   timeout_.start ();
   prepare ();
@@ -411,8 +410,8 @@ bool BestSPApplicationTestController::startRequest (quint64 frequency, QString c
   window_->ui->dxGridEntry->clear ();
   window_->ui->actionHideAS->setChecked (false);
   window_->ui->actionIgnoreB4->setChecked (false);
-  window_->ui->actionIgnoreIgnored->setChecked (false);
-  ignoreList.clear ();
+  window_->m_config.mutate_hidden_stations ([] (auto& list) { list.clear (); });
+  window_->m_config.set_decode_rule_menu_switch ("ShowHiddenCallers", false);
   window_->ui->respondComboBox->setCurrentIndex (
     window_->ui->respondComboBox->findData (static_cast<int> (AutoRespondPolicy::None)));
   window_->ui->cbBypass->setChecked (false);
@@ -474,7 +473,7 @@ bool BestSPApplicationTestController::run ()
           if (!startRequest (14080000, QString {"Migrated %1 with BP %2"}.arg (candidate, bypass ? "on" : "off")))
             return false;
           window_->ui->cbBypass->setChecked (bypass);
-          auto* pane = window_->ui->decodedTextBrowser;
+          auto* pane = window_->bandActivityDisplay ();
           pane->clear ();
           if (!record (payload)) return false;
           if (!require (pane->toPlainText ().contains (payload) == bypass,
@@ -492,16 +491,13 @@ bool BestSPApplicationTestController::run ()
   {
     if (!startRequest (14080000, "Keep callers visible with explicit display exclusions")) return false;
     auto& config = window_->m_config;
-    auto * pane = window_->ui->decodedTextBrowser;
-    auto * ignore_action = window_->ui->actionHideIgnored;
+    auto * pane = window_->bandActivityDisplay ();
     auto * cq_only = window_->ui->cbCQonly;
-    auto const ignored_before = ignore_action->isChecked ();
     auto const cq_only_before = cq_only->isChecked ();
-    auto const previous_ignore_list = ignoreList;
     auto restore = qScopeGuard ([&] {
-      if (ignore_action->isChecked () != ignored_before) ignore_action->trigger ();
       cq_only->setChecked (cq_only_before);
-      ignoreList = previous_ignore_list;
+      config.mutate_hidden_stations ([] (auto& list) { list.clear (); });
+      config.set_decode_rule_menu_switch ("ShowHiddenCallers", false);
       config.set_decode_rule_menu_switch ("KeepCallersVisible", false);
       config.set_decode_rule_menu_switch ("Whitelisted", false);
       config.set_decode_rule_menu_switch ("FiltersForWaitAndPounceOnly", false);
@@ -509,7 +505,7 @@ bool BestSPApplicationTestController::run ()
     if (!require (config.set_decode_rule_menu_switch ("KeepCallersVisible", true),
                   "Could not enable caller visibility.")) return false;
     cq_only->setChecked (true);
-    auto check_caller = [&] (QString const& payload, bool visible) {
+    auto check_caller = [&] (QString const& payload, bool visible, bool expect_keep_caller = true) {
       pane->clear ();
       if (!record (payload)) return false;
       auto const samples = window_->decodeRuleSamples ();
@@ -517,7 +513,7 @@ bool BestSPApplicationTestController::run ()
       auto const preview = window_->previewBuiltinDecodeRules (config.builtin_decode_rules (), samples.first ());
       auto const sender_and_exchange = payload.section (QLatin1Char (' '), 1);
       return require (pane->toPlainText ().contains (sender_and_exchange) == visible
-                        && preview.keeps_caller_visible == visible
+                        && preview.keeps_caller_visible == (visible && expect_keep_caller)
                         && preview.hides_band_activity != visible
                         && preview.filters_automatic_selection,
                       QString {"Live or preview caller visibility disagreed for %1."}.arg (payload));
@@ -537,11 +533,18 @@ bool BestSPApplicationTestController::run ()
         || !check_caller ("K1ABC JA2BAD -10", false)
         || !check_caller ("<...> VE3ABC R-10", false)) return false;
 
-    ignoreList = "VE3ABC,";
-    if (!ignore_action->isChecked ()) ignore_action->trigger ();
+    // Hidden stations stay hidden even when calling us unless ShowHiddenCallers is enabled.
+    config.mutate_hidden_stations ([] (auto& list) {
+      list = {DecodeRules::HiddenStationEntry {QStringLiteral ("VE3ABC"), false, true}};
+    });
     if (!check_caller ("K1ABC VE3ABC R-10", false)) return false;
+    if (!require (config.set_decode_rule_menu_switch ("ShowHiddenCallers", true),
+                  "Could not enable ShowHiddenCallers.")) return false;
+    if (!check_caller ("K1ABC VE3ABC R-09", true, true)) return false;
+    if (!require (config.set_decode_rule_menu_switch ("ShowHiddenCallers", false),
+                  "Could not disable ShowHiddenCallers.")) return false;
 
-    ignoreList.clear ();
+    config.mutate_hidden_stations ([] (auto& list) { list.clear (); });
     if (!require (config.set_decode_rule_menu_switch ("Whitelisted", true),
                   "Could not enable the whitelist.")) return false;
     if (!check_caller ("K1ABC VE3ABC -11", false)) return false;
@@ -671,7 +674,7 @@ bool BestSPApplicationTestController::workedTodaySelections ()
           if (!startRequest (14080000, QString {"%1 Today with BP %2"}
                              .arg (ignore ? "Ignore" : "Hide", bypass ? "on" : "off"))) return false;
           window_->ui->cbBypass->setChecked (bypass);
-          auto * pane = window_->ui->decodedTextBrowser;
+          auto * pane = window_->bandActivityDisplay ();
           pane->clear ();
           if (!record ("CQ JA1ABC PM95")) return false;
           auto const samples = window_->decodeRuleSamples ();
@@ -680,7 +683,7 @@ bool BestSPApplicationTestController::workedTodaySelections ()
           auto const& rules = config.builtin_decode_rules ();
           auto const preview = window_->previewBuiltinDecodeRules (rules, samples.first ());
           bool const hidden = !ignore && !bypass;
-          bool const excluded = ignore || hidden;
+          bool const excluded = true;
           if (!require (pane->toPlainText ().contains ("CQ JA1ABC PM95") == !hidden
                         && preview.hides_band_activity == hidden
                         && preview.filters_automatic_selection == excluded,
@@ -771,46 +774,68 @@ bool BestSPApplicationTestController::previewRuleExamples ()
   QTimer::singleShot (0, this, [&] {
     auto * dialog = qobject_cast<QDialog *> (QApplication::activeModalWidget ());
     auto close = qScopeGuard ([dialog] {if (dialog) dialog->reject ();});
-    if (!require (dialog && dialog->objectName () == "decode_rules_dialog", "The shortcut must open the editor directly.")) return;
-    auto * list = dialog->findChild<QListWidget *> ("decode_rule_list");
-    auto * samples = dialog->findChild<QComboBox *> ("decode_rule_sample");
-    auto * filters_view = dialog->findChild<QAbstractButton *> ("decode_rule_view_filters");
-    auto * highlights_view = dialog->findChild<QAbstractButton *> ("decode_rule_view_highlights");
-    auto * preview = dialog->findChild<QTextBrowser *> ("decode_rule_preview");
-    if (!require (list && samples && preview && filters_view && highlights_view && filters_view->isChecked (),
-                  "Expected the filter view and its preview.")) return;
-    auto select_rule = [list] (QString const& title) {
-      auto const rows = list->findItems (title + " ·", Qt::MatchStartsWith);
-      if (rows.size () != 1) return false;
-      list->setCurrentItem (rows.first ());
-      return true;
-    };
-    auto select_sample = [samples] (QString const& payload) {
-      auto const row = samples->findText (payload, Qt::MatchContains);
-      if (row < 0) return false;
+    if (!require (dialog && dialog->objectName () == "simple_decode_settings_dialog",
+                  "The shortcut must open the simple Filters, Colors & Alerts dialog.")) return;
+    auto * worked_b4 = dialog->findChild<QComboBox *> ("simple_worked_b4_combo");
+    auto * tree = dialog->findChild<QTreeWidget *> ("simple_highlights_tree");
+    auto * adv_btn = dialog->findChild<QPushButton *> ("simple_advanced_rules_button");
+    if (!require (worked_b4 && tree && adv_btn, "Expected simple page controls and Advanced Rules button.")) return;
+    if (!require (worked_b4->currentIndex () == 2, "The editor must reflect the quick HideB4 toggle.")) return;
+
+    // Stage 1: Verify preview reflects Hide Worked Before before changing anything.
+    bool stage1_ok {false};
+    QTimer::singleShot (0, dialog, [&] {
+      auto * adv = qobject_cast<QDialog *> (QApplication::activeModalWidget ());
+      auto close_adv = qScopeGuard ([adv] {if (adv) adv->reject ();});
+      if (!adv || adv->objectName () != "decode_rules_dialog") return;
+      auto * samples = adv->findChild<QComboBox *> ("decode_rule_sample");
+      auto * preview = adv->findChild<QTextBrowser *> ("decode_rule_preview");
+      if (!samples || !preview) return;
+      auto select_sample = [samples] (QString const& payload) {
+        auto const row = samples->findText (payload, Qt::MatchContains);
+        if (row < 0) return false;
+        samples->setCurrentIndex (row);
+        return true;
+      };
+      stage1_ok = select_sample ("CQ DL1ABC JO31") && preview->toPlainText ().contains ("Hidden in Band Activity")
+        && select_sample ("CQ K1ABC FN42") && preview->toPlainText ().contains ("history is unavailable");
+    });
+    adv_btn->click ();
+    if (!require (stage1_ok, "Advanced Rules preview did not explain Hide Worked Before and unknown history.")) return;
+
+    // Stage 2: Turn off HideB4 and enable CQ color + sound independently on the simple page, then verify preview.
+    worked_b4->setCurrentIndex (0);
+    QTreeWidgetItem * cq_item {nullptr};
+    for (int i = 0; i < tree->topLevelItemCount (); ++i)
+      {
+        if (tree->topLevelItem (i)->data (0, Qt::UserRole).toInt ()
+            == static_cast<int> (DecodeHighlightingModel::Highlight::CQ))
+          {
+            cq_item = tree->topLevelItem (i);
+            break;
+          }
+      }
+    if (!require (cq_item, "Could not find CQ row on simple page.")) return;
+    cq_item->setCheckState (1, Qt::Checked);
+    cq_item->setCheckState (2, Qt::Checked);
+
+    bool stage2_ok {false};
+    QTimer::singleShot (0, dialog, [&] {
+      auto * adv = qobject_cast<QDialog *> (QApplication::activeModalWidget ());
+      auto close_adv = qScopeGuard ([adv] {if (adv) adv->reject ();});
+      if (!adv || adv->objectName () != "decode_rules_dialog") return;
+      auto * samples = adv->findChild<QComboBox *> ("decode_rule_sample");
+      auto * preview = adv->findChild<QTextBrowser *> ("decode_rule_preview");
+      if (!samples || !preview) return;
+      auto const row = samples->findText ("CQ W1AW FN31", Qt::MatchContains);
+      if (row < 0) return;
       samples->setCurrentIndex (row);
-      return true;
-    };
-    if (!require (select_rule ("Worked Before on Band"), "Could not select Worked Before on Band.")) return;
-    auto * hide = dialog->findChild<QCheckBox *> ("decode_rule_builtin_HideB4");
-    if (!require (hide && hide->isChecked (), "The editor must reflect the quick toggle.")) return;
-    if (!require (select_sample ("CQ DL1ABC JO31") && preview->toPlainText ().contains ("Hidden in Band Activity"),
-                  "The worked synthetic example did not match Hide Worked Before.")
-        || !require (select_sample ("CQ K1ABC FN42") && preview->toPlainText ().contains ("history is unavailable"),
-                     "The unknown example should explain why worked-before cannot be determined.")) return;
-    hide->setChecked (false);
-    highlights_view->click ();
-    if (!require (select_rule (DecodeHighlightingModel::highlight_name (DecodeHighlightingModel::Highlight::CQ)),
-                  "Could not select CQ highlighting.")) return;
-    auto * highlight = dialog->findChild<QCheckBox *> ("decode_rule_builtin_highlight");
-    auto * alert = dialog->findChild<QCheckBox *> ("decode_rule_builtin_alert_CQ");
-    if (!require (highlight && alert, "CQ highlight and alert must be on the same rule.")) return;
-    highlight->setChecked (true);
-    alert->setChecked (true);
-    if (!require (select_sample ("CQ W1AW FN31"), "Could not select the W1AW example.")) return;
-    auto const decode = preview->document ()->find (QStringLiteral ("CQ W1AW FN31"));
-    verified = require (!decode.isNull () && decode.charFormat ().background ().style () != Qt::NoBrush
-                        && preview->document ()->firstBlock ().text ().contains ("Queued alerts"),
+      auto const decode = preview->document ()->find (QStringLiteral ("CQ W1AW FN31"));
+      stage2_ok = !decode.isNull () && decode.charFormat ().background ().style () != Qt::NoBrush
+        && preview->document ()->firstBlock ().text ().contains ("Queued alerts");
+    });
+    adv_btn->click ();
+    verified = require (stage2_ok,
                         "The preview must paint the CQ color and show the queued alert in its outcome.");
   });
   shortcut->trigger ();
@@ -824,7 +849,7 @@ bool BestSPApplicationTestController::previewRuleExamples ()
 bool BestSPApplicationTestController::hiddenDecodeAlert ()
 {
   QScopedValueRollback<bool> mute {m_muted, false};
-  auto * pane = window_->ui->decodedTextBrowser;
+  auto * pane = window_->bandActivityDisplay ();
   DecodedText const decode {"120000 -10  0.3 1900 +  K1ABC K8WNT -10"};
   auto display = [&] (bool cqOnly) {
     return pane->displayDecodedText (decode, "K1ABC", "FT4", false, window_->m_logBook,
@@ -895,29 +920,38 @@ bool BestSPApplicationTestController::customRowAndOverlayAcceptanceTest ()
       auto * dialog = qobject_cast<QDialog *> (QApplication::activeModalWidget ());
       auto close = qScopeGuard ([dialog] {if (dialog && dialog->isVisible ()) dialog->reject ();});
       if (!dialog) return;
-      auto * all_view = dialog->findChild<QAbstractButton *> ("decode_rule_view_all");
-      auto * list = dialog->findChild<QListWidget *> ("decode_rule_list");
-      if (!all_view || !list) return;
-      all_view->click ();
-      auto enable_builtin = [&] (QString const& title) {
-        auto const rows = list->findItems (title + " ·", Qt::MatchStartsWith);
-        if (rows.size () != 1) return false;
-        list->setCurrentItem (rows.first ());
-        auto * hl = dialog->findChild<QCheckBox *> ("decode_rule_builtin_highlight");
-        if (!hl) return false;
-        hl->setChecked (true);
-        return true;
+      auto * tree = dialog->findChild<QTreeWidget *> ("simple_highlights_tree");
+      auto * edit_orange = dialog->findChild<QPushButton *> ("simple_edit_wanted_orange_button");
+      auto * orange_hl = dialog->findChild<QCheckBox *> ("simple_wanted_orange_color_check");
+      if (!tree || !edit_orange || !orange_hl) return;
+      auto enable_highlight = [&] (DecodeHighlightingModel::Highlight type) {
+        for (int i = 0; i < tree->topLevelItemCount (); ++i)
+          {
+            auto * item = tree->topLevelItem (i);
+            if (item->data (0, Qt::UserRole).toInt () == static_cast<int> (type))
+              {
+                item->setCheckState (1, Qt::Checked);
+                return true;
+              }
+          }
+        return false;
       };
-      if (!enable_builtin (DecodeHighlightingModel::highlight_name (DecodeHighlightingModel::Highlight::DXCC))
-          || !enable_builtin (DecodeHighlightingModel::highlight_name (DecodeHighlightingModel::Highlight::LotW)))
+      if (!enable_highlight (DecodeHighlightingModel::Highlight::DXCC)
+          || !enable_highlight (DecodeHighlightingModel::Highlight::LotW))
         return;
-      auto const orange_rows = list->findItems ("Highlight orange ·", Qt::MatchStartsWith);
-      if (orange_rows.size () != 1) return;
-      list->setCurrentItem (orange_rows.first ());
-      auto * orange_calls = dialog->findChild<QPlainTextEdit *> ("decode_rule_wanted_calls_HighlightOrangeCallsigns");
-      auto * orange_hl = dialog->findChild<QCheckBox *> ("decode_rule_builtin_HighlightOrange");
-      if (!orange_calls || !orange_hl) return;
-      orange_calls->setPlainText ("K8WNT, JA1ABC");
+      bool edited_orange {false};
+      QTimer::singleShot (0, dialog, [&] {
+        auto * sub = qobject_cast<QDialog *> (QApplication::activeModalWidget ());
+        auto close_sub = qScopeGuard ([sub] {if (sub && sub->isVisible ()) sub->reject ();});
+        if (!sub) return;
+        auto * calls = sub->findChild<QPlainTextEdit *> ("wanted_dialog_calls_edit");
+        if (!calls) return;
+        calls->setPlainText ("K8WNT, JA1ABC");
+        edited_orange = true;
+        sub->accept ();
+      });
+      edit_orange->click ();
+      if (!edited_orange) return;
       orange_hl->setChecked (true);
       applied = true;
       dialog->accept ();
@@ -940,12 +974,12 @@ bool BestSPApplicationTestController::customRowAndOverlayAcceptanceTest ()
   QColor const custom_row_bg {"#ffd76b"};
 
   auto verify_band_activity_row = [&] (QColor const& expected_row_bg, QString const& stage) {
-    window_->ui->decodedTextBrowser->erase ();
+    window_->bandActivityDisplay ()->erase ();
     if (!startRequest (14080000, stage) || !record ("CQ JA1ABC PM95")) return false;
     window_->setBestSPArmed (false);
     static_cast<ScriptedDecoderBackend *> (backend_)->complete ();
     if (!waitUntil ([this] {return !window_->decoderBusy ();}, "Decoder did not finish.")) return false;
-    auto const block = window_->ui->decodedTextBrowser->document ()->lastBlock ();
+    auto const block = window_->bandActivityDisplay ()->document ()->lastBlock ();
     auto format_at = [&block] (int offset) {
       QTextCursor cursor {block};
       cursor.setPosition (block.position () + offset + 1);
@@ -969,52 +1003,62 @@ bool BestSPApplicationTestController::customRowAndOverlayAcceptanceTest ()
       auto * dialog = qobject_cast<QDialog *> (QApplication::activeModalWidget ());
       auto close = qScopeGuard ([dialog] {if (dialog && dialog->isVisible ()) dialog->reject ();});
       if (!dialog) return;
-      auto * samples = dialog->findChild<QComboBox *> ("decode_rule_sample");
-      auto * preview = dialog->findChild<QTextBrowser *> ("decode_rule_preview");
-      auto * add_rule = dialog->findChild<QPushButton *> ("decode_rule_new");
-      auto * add_action = dialog->findChild<QPushButton *> ("decode_rule_add_action");
-      auto * name = dialog->findChild<QLineEdit *> ("decode_rule_name");
-      if (!samples || !preview || !add_rule || !add_action || !name) return;
+      auto * adv_btn = dialog->findChild<QPushButton *> ("simple_advanced_rules_button");
+      if (!adv_btn) return;
+      QTimer::singleShot (0, dialog, [&] {
+        auto * adv = qobject_cast<QDialog *> (QApplication::activeModalWidget ());
+        auto close_adv = qScopeGuard ([adv] {if (adv && adv->isVisible ()) adv->reject ();});
+        if (!adv) return;
+        auto * samples = adv->findChild<QComboBox *> ("decode_rule_sample");
+        auto * preview = adv->findChild<QTextBrowser *> ("decode_rule_preview");
+        auto * add_rule = adv->findChild<QToolButton *> ("decode_rule_new");
+        auto * add_action = adv->findChild<QPushButton *> ("decode_rule_add_action");
+        auto * name = adv->findChild<QLineEdit *> ("decode_rule_name");
+        if (!samples || !preview || !add_rule || !add_rule->menu () || add_rule->menu ()->actions ().isEmpty ()
+            || !add_action || !name) return;
 
-      auto const sample_idx = samples->findText ("CQ JA1ABC PM95", Qt::MatchContains);
-      if (sample_idx < 0) return;
-      samples->setCurrentIndex (sample_idx);
-      auto const baseline_text = preview->toPlainText ();
-      if (!baseline_text.contains ("Japan")
-          || !baseline_text.contains ("Row background from New DXCC.")
-          || !baseline_text.contains ("Row text color from LoTW User.")
-          || !baseline_text.contains ("Callsign/token highlight from Highlight Orange."))
-        return;
+        auto const sample_idx = samples->findText ("CQ JA1ABC PM95", Qt::MatchContains);
+        if (sample_idx < 0) return;
+        samples->setCurrentIndex (sample_idx);
+        auto const baseline_text = preview->toPlainText ();
+        if (!baseline_text.contains ("Japan")
+            || !baseline_text.contains ("Row background from New DXCC.")
+            || !baseline_text.contains ("Row text color from LoTW User.")
+            || !baseline_text.contains ("Callsign/token highlight from Highlight Orange."))
+          return;
 
-      add_rule->click ();
-      name->setText ("Custom JA row");
-      auto * value = dialog->findChild<QLineEdit *> ("decode_rule_value_1");
-      auto * scope = dialog->findChild<QComboBox *> ("decode_rule_highlight_scope_1");
-      if (!value || !scope) return;
-      value->setText ("JA1ABC");
-      // While scope is still Sender callsign, the opaque custom sender background covers Orange cleanly.
-      auto const sender_cover_text = preview->toPlainText ();
-      if (!sender_cover_text.contains ("Sender background from Custom JA row.")
-          || sender_cover_text.contains ("Callsign/token highlight from Highlight Orange."))
-        return;
+        add_rule->menu ()->actions ().first ()->trigger ();
+        name->setText ("Custom JA row");
+        auto * value = adv->findChild<QLineEdit *> ("decode_rule_value_1");
+        auto * scope = adv->findChild<QComboBox *> ("decode_rule_highlight_scope_1");
+        if (!value || !scope) return;
+        value->setText ("JA1ABC");
+        // While scope is still Sender callsign, the opaque custom sender background covers Orange cleanly.
+        auto const sender_cover_text = preview->toPlainText ();
+        if (!sender_cover_text.contains ("Sender background from Custom JA row.")
+            || sender_cover_text.contains ("Callsign/token highlight from Highlight Orange."))
+          return;
 
-      scope->setCurrentIndex (scope->findData ("row"));
-      add_action->click ();
+        scope->setCurrentIndex (scope->findData ("row"));
+        add_action->click ();
 
-      auto const custom_text = preview->toPlainText ();
-      auto const cq_cursor = preview->document ()->find ("CQ ");
-      auto const call_cursor = preview->document ()->find ("JA1ABC");
-      if (cq_cursor.isNull () || call_cursor.isNull ()) return;
-      if (!custom_text.contains ("Japan")
-          || !custom_text.contains ("Row background from Custom JA row.")
-          || !custom_text.contains ("Row text color from LoTW User.")
-          || !custom_text.contains ("Callsign/token highlight from Highlight Orange.")
-          || cq_cursor.charFormat ().background ().color () != custom_row_bg
-          || cq_cursor.charFormat ().foreground ().color () != lotw_fg
-          || call_cursor.charFormat ().background ().color () != orange_bg)
-        return;
-      verified = true;
-      dialog->accept ();
+        auto const custom_text = preview->toPlainText ();
+        auto const cq_cursor = preview->document ()->find ("CQ ");
+        auto const call_cursor = preview->document ()->find ("JA1ABC");
+        if (cq_cursor.isNull () || call_cursor.isNull ()) return;
+        if (!custom_text.contains ("Japan")
+            || !custom_text.contains ("Row background from Custom JA row.")
+            || !custom_text.contains ("Row text color from LoTW User.")
+            || !custom_text.contains ("Callsign/token highlight from Highlight Orange.")
+            || cq_cursor.charFormat ().background ().color () != custom_row_bg
+            || cq_cursor.charFormat ().foreground ().color () != lotw_fg
+            || call_cursor.charFormat ().background ().color () != orange_bg)
+          return;
+        verified = true;
+        adv->accept ();
+      });
+      adv_btn->click ();
+      if (verified) dialog->accept ();
     });
     shortcut->trigger ();
     if (!require (verified, "Preview did not compose custom row background with LoTW foreground and Orange callsign.")) return false;
@@ -1069,7 +1113,8 @@ bool BestSPApplicationTestController::customRowAndOverlayAcceptanceTest ()
     QProcess child;
     auto env = QProcessEnvironment::systemEnvironment ();
     env.insert ("QT_QPA_PLATFORM", "offscreen");
-    env.insert ("WSJT_QMAP_SHARED_MEMORY_KEY", "mem_qmap-test_wsjtx_best_sp_v2_restart");
+    if (!require (GuiTest::prepare (env, QDir {env.value ("WSJT_TEST_ROOT")}, "restart"),
+                  "Cannot prepare the restart profile.")) return false;
     env.insert ("WSJT_TEST_DECODE_RULES_V2_RESTART", window_->m_settings->fileName ());
     child.setProcessEnvironment (env);
     child.start (QCoreApplication::applicationFilePath (),
@@ -1086,28 +1131,35 @@ bool BestSPApplicationTestController::customRowAndOverlayAcceptanceTest ()
       auto * dialog = qobject_cast<QDialog *> (QApplication::activeModalWidget ());
       auto close = qScopeGuard ([dialog] {if (dialog && dialog->isVisible ()) dialog->reject ();});
       if (!dialog) return;
-      auto * all_view = dialog->findChild<QAbstractButton *> ("decode_rule_view_all");
-      auto * list = dialog->findChild<QListWidget *> ("decode_rule_list");
-      auto * samples = dialog->findChild<QComboBox *> ("decode_rule_sample");
-      auto * preview = dialog->findChild<QTextBrowser *> ("decode_rule_preview");
-      auto * ok = dialog->findChild<QPushButton *> ("decode_rule_ok");
-      if (!all_view || !list || !samples || !preview || !ok) return;
-      all_view->click ();
-      auto const rows = list->findItems ("Custom JA row ·", Qt::MatchStartsWith);
-      if (rows.size () != 1) return;
-      list->setCurrentItem (rows.first ());
-      samples->setCurrentIndex (samples->findText ("CQ JA1ABC PM95", Qt::MatchContains));
+      auto * adv_btn = dialog->findChild<QPushButton *> ("simple_advanced_rules_button");
+      if (!adv_btn) return;
+      QTimer::singleShot (0, dialog, [&] {
+        auto * adv = qobject_cast<QDialog *> (QApplication::activeModalWidget ());
+        auto close_adv = qScopeGuard ([adv] {if (adv && adv->isVisible ()) adv->reject ();});
+        if (!adv) return;
+        auto * list = adv->findChild<QListWidget *> ("decode_rule_list");
+        auto * samples = adv->findChild<QComboBox *> ("decode_rule_sample");
+        auto * preview = adv->findChild<QTextBrowser *> ("decode_rule_preview");
+        auto * ok = adv->findChild<QPushButton *> ("decode_rule_ok");
+        if (!list || !samples || !preview || !ok) return;
+        auto const rows = list->findItems ("Custom JA row ·", Qt::MatchStartsWith);
+        if (rows.size () != 1) return;
+        list->setCurrentItem (rows.first ());
+        samples->setCurrentIndex (samples->findText ("CQ JA1ABC PM95", Qt::MatchContains));
 
-      auto * clear_bg = dialog->findChild<QPushButton *> ("decode_rule_color_clear_1");
-      if (!clear_bg || !clear_bg->isEnabled ()) return;
-      clear_bg->click ();
-      if (!ok->isEnabled ()
-          || !preview->toPlainText ().contains ("Row background from New DXCC.")
-          || !preview->toPlainText ().contains ("Row text color from LoTW User.")
-          || !preview->toPlainText ().contains ("Callsign/token highlight from Highlight Orange."))
-        return;
-      cleared = true;
-      dialog->accept ();
+        auto * clear_bg = adv->findChild<QPushButton *> ("decode_rule_color_clear_1");
+        if (!clear_bg || !clear_bg->isEnabled ()) return;
+        clear_bg->click ();
+        if (!ok->isEnabled ()
+            || !preview->toPlainText ().contains ("Row background from New DXCC.")
+            || !preview->toPlainText ().contains ("Row text color from LoTW User.")
+            || !preview->toPlainText ().contains ("Callsign/token highlight from Highlight Orange."))
+          return;
+        cleared = true;
+        adv->accept ();
+      });
+      adv_btn->click ();
+      if (cleared) dialog->accept ();
     });
     shortcut->trigger ();
     if (!require (cleared, "One-click Clear did not allow immediate Apply and restore New DXCC in preview.")) return false;
@@ -1137,13 +1189,13 @@ bool BestSPApplicationTestController::verifyRestartedV2Profile ()
   QColor const custom_row_bg {"#ffd76b"};
 
   window_->ui->cbBypass->setChecked (false);
-  window_->ui->decodedTextBrowser->erase ();
+  window_->bandActivityDisplay ()->erase ();
   if (!startRequest (14080000, scenario_) || !record ("CQ JA1ABC PM95")) return false;
   window_->setBestSPArmed (false);
   static_cast<ScriptedDecoderBackend *> (backend_)->complete ();
   if (!waitUntil ([this] {return !window_->decoderBusy ();}, "Restarted decoder did not finish.")) return false;
 
-  auto const block = window_->ui->decodedTextBrowser->document ()->lastBlock ();
+  auto const block = window_->bandActivityDisplay ()->document ()->lastBlock ();
   auto format_at = [&block] (int offset) {
     QTextCursor cursor {block};
     cursor.setPosition (block.position () + offset + 1);
@@ -1164,25 +1216,33 @@ bool BestSPApplicationTestController::verifyRestartedV2Profile ()
     auto * dialog = qobject_cast<QDialog *> (QApplication::activeModalWidget ());
     auto close = qScopeGuard ([dialog] {if (dialog && dialog->isVisible ()) dialog->reject ();});
     if (!dialog) return;
-    auto * samples = dialog->findChild<QComboBox *> ("decode_rule_sample");
-    auto * preview = dialog->findChild<QTextBrowser *> ("decode_rule_preview");
-    if (!samples || !preview) return;
-    auto const idx = samples->findText ("CQ JA1ABC PM95", Qt::MatchContains);
-    if (idx < 0) return;
-    samples->setCurrentIndex (idx);
-    auto const text = preview->toPlainText ();
-    auto const preview_row = preview->document ()->findBlockByNumber (1).text ();
-    auto const cq_cursor = preview->document ()->find ("CQ ");
-    auto const call_cursor = preview->document ()->find ("JA1ABC");
-    preview_ok = !cq_cursor.isNull () && !call_cursor.isNull ()
-      && preview_row == block.text ()
-      && text.contains ("Japan")
-      && text.contains ("Row background from Custom JA row.")
-      && text.contains ("Row text color from LoTW User.")
-      && text.contains ("Callsign/token highlight from Highlight Orange.")
-      && cq_cursor.charFormat ().background ().color () == custom_row_bg
-      && cq_cursor.charFormat ().foreground ().color () == lotw_fg
-      && call_cursor.charFormat ().background ().color () == orange_bg;
+    auto * adv_btn = dialog->findChild<QPushButton *> ("simple_advanced_rules_button");
+    if (!adv_btn) return;
+    QTimer::singleShot (0, dialog, [&] {
+      auto * adv = qobject_cast<QDialog *> (QApplication::activeModalWidget ());
+      auto close_adv = qScopeGuard ([adv] {if (adv && adv->isVisible ()) adv->reject ();});
+      if (!adv) return;
+      auto * samples = adv->findChild<QComboBox *> ("decode_rule_sample");
+      auto * preview = adv->findChild<QTextBrowser *> ("decode_rule_preview");
+      if (!samples || !preview) return;
+      auto const idx = samples->findText ("CQ JA1ABC PM95", Qt::MatchContains);
+      if (idx < 0) return;
+      samples->setCurrentIndex (idx);
+      auto const text = preview->toPlainText ();
+      auto const preview_row = preview->document ()->findBlockByNumber (1).text ();
+      auto const cq_cursor = preview->document ()->find ("CQ ");
+      auto const call_cursor = preview->document ()->find ("JA1ABC");
+      preview_ok = !cq_cursor.isNull () && !call_cursor.isNull ()
+        && preview_row == block.text ()
+        && text.contains ("Japan")
+        && text.contains ("Row background from Custom JA row.")
+        && text.contains ("Row text color from LoTW User.")
+        && text.contains ("Callsign/token highlight from Highlight Orange.")
+        && cq_cursor.charFormat ().background ().color () == custom_row_bg
+        && cq_cursor.charFormat ().foreground ().color () == lotw_fg
+        && call_cursor.charFormat ().background ().color () == orange_bg;
+    });
+    adv_btn->click ();
   });
   shortcut->trigger ();
   return require (preview_ok, "Fresh launch preview did not agree with saved v2 Band Activity row.");
@@ -1264,7 +1324,7 @@ bool BestSPApplicationTestController::competingCQSelections ()
     window_->ui->respondComboBox->setCurrentIndex (
       window_->ui->respondComboBox->findData (static_cast<int> (policy)));
   };
-  auto const activate = [this, &selectPolicy] (bool waitCall) {
+  auto const activate = [this, &selectPolicy] (bool waitCall, bool autoSeq = true) {
     window_->ui->cbAutoSeq->setChecked (true);
     if (waitCall)
       {
@@ -1275,7 +1335,7 @@ bool BestSPApplicationTestController::competingCQSelections ()
                         "The Wait and Call control did not activate its intent.");
       }
     selectPolicy (AutoRespondPolicy::First);
-    window_->ui->respondComboBox->setVisible (true);
+    window_->ui->cbAutoSeq->setChecked (autoSeq);
     window_->activateWindow ();
     window_->ui->autoButton->setFocus ();
     QApplication::processEvents (QEventLoop::ExcludeUserInputEvents);
@@ -1335,28 +1395,47 @@ bool BestSPApplicationTestController::competingCQSelections ()
   if (!require (window_->m_bestSP.armed (), "Inhibited Wait and Call prevented arming.")
       || !complete ("W1AW")) return false;
 
-  for (int const dormant : {0, 1, 2})
+  enum class Pause {Policy, AutoSeq, Swl, ArmWhileOff};
+  struct Scenario {Pause pause; QString description;};
+  Scenario const scenarios[] {
+    {Pause::Policy, "response policy reactivates dormant Pounce"},
+    {Pause::AutoSeq, "Auto Seq reactivates dormant Pounce"},
+    {Pause::Swl, "leaving SWL view reactivates dormant Pounce"},
+    {Pause::ArmWhileOff, "Pounce armed with Auto Seq off activates when restored"}
+  };
+  for (auto const& [pause, description] : scenarios)
     {
-      QString const scenarios[] {"response policy reactivates dormant Pounce",
-                                 "Auto Seq reactivates dormant Pounce",
-                                 "leaving SWL view reactivates dormant Pounce"};
-      if (!startRequest (14080000, scenarios[dormant])) return false;
+      if (!startRequest (14080000, description)) return false;
       window_->setBestSPArmed (false);
-      if (!activate (false)) return false;
-      if (dormant == 0) selectPolicy (AutoRespondPolicy::None);
-      else if (dormant == 1) window_->ui->cbAutoSeq->setChecked (false);
-      else window_->ui->actionSWL_Mode->trigger ();
+      if (!activate (false, pause != Pause::ArmWhileOff)) return false;
+      if (pause == Pause::Policy) selectPolicy (AutoRespondPolicy::None);
+      else if (pause == Pause::AutoSeq) window_->ui->cbAutoSeq->setChecked (false);
+      else if (pause == Pause::Swl) window_->ui->actionSWL_Mode->trigger ();
+      auto const * button = window_->ui->autoButton;
+      if (pause == Pause::ArmWhileOff
+          && !require (button->toolTip ().contains ("armed but paused")
+                       && button->accessibleDescription () == button->toolTip (),
+                       "Dormant Pounce was reported as active.")) return false;
       QKeyEvent key {QEvent::KeyPress, Qt::Key_B, Qt::AltModifier};
       QApplication::sendEvent (window_, &key);
       if (!require (pounce && window_->m_bestSP.armed (), "Dormant Pounce prevented arming.")
           || !record ("CQ JA1ABC PM95")) return false;
-      if (dormant == 0) selectPolicy (AutoRespondPolicy::First);
-      else if (dormant == 1) window_->ui->cbAutoSeq->setChecked (true);
-      else window_->ui->actionSWL_Mode->trigger ();
+      if (pause == Pause::Policy) selectPolicy (AutoRespondPolicy::First);
+      else if (pause == Pause::Swl) window_->ui->actionSWL_Mode->trigger ();
+      else window_->ui->cbAutoSeq->setChecked (true);
       if (!feedbackMatches (false, pounceCanceled)) return false;
       scripted->record ("CQ W1AW FN31");
       if (!complete ("W1AW")) return false;
     }
+
+  if (!startRequest (14080000, "Pounce still competes while the lower panel is hidden")) return false;
+  window_->setBestSPArmed (false);
+  if (!activate (false)) return false;
+  window_->ui->lower_panel_widget->hide ();
+  if (!attemptArming (true, pounceRejected)) return false;
+  scripted->record ("CQ W1AW FN31");
+  if (!complete ("W1AW")) return false;
+  window_->ui->lower_panel_widget->show ();
 
   if (!startRequest (14080000, "no eligible winner retains arming across receptions")) return false;
   auto const armedFeedback = window_->ui->pbBestSP->accessibleDescription ();
@@ -1721,10 +1800,12 @@ bool BestSPApplicationTestController::contextAndReplyPaths ()
                 "Completion selected a station from an obsolete operating context.")) return false;
   std::cerr << "WSJT-X Best S+P integration: " << scenario_.toStdString () << " passed" << std::endl;
 
-  if (!startRequest (1000000, "unknown-band ignored call stays ineligible")) return false;
-  window_->ui->actionIgnoreIgnored->setChecked (true);
-  ignoreList = "JA1ABC,";
+  if (!startRequest (1000000, "unknown-band hidden call stays ineligible")) return false;
+  window_->m_config.mutate_hidden_stations ([] (auto& list) {
+    list = {DecodeRules::HiddenStationEntry {QStringLiteral ("JA1ABC"), false, true}};
+  });
   if (!record ("CQ JA1ABC PM95") || !complete ({})) return false;
+  window_->m_config.mutate_hidden_stations ([] (auto& list) { list.clear (); });
 
   if (!startRequest (14080000, "rearming retains all in-flight observations")
       || !record ("CQ W1AW FN31")) return false;
@@ -1750,13 +1831,29 @@ bool BestSPApplicationTestController::contextAndReplyPaths ()
       if (!startRequest (14080000, policy == AutoRespondPolicy::First
                          ? "direct reply reaches CQ First while Best S+P is armed"
                          : "direct reply reaches CQ Max Distance while Best S+P is armed")) return false;
-      window_->ui->respondComboBox->setVisible (true);
+      window_->ui->cbAutoSeq->setChecked (true);
       window_->ui->respondComboBox->setCurrentIndex (
         window_->ui->respondComboBox->findData (static_cast<int> (policy)));
       window_->genStdMsgs ("-10");
       window_->setTxMsg (6);
       window_->m_bCallingCQ = true;
       window_->ui->autoButton->click ();
+      if (!require (window_->pendingCqAutoRespondIntent (), "No pending CQ in the normal layout.")) return false;
+      window_->ui->actionSWL_Mode->trigger ();
+      if (!require (!window_->pendingCqAutoRespondIntent (), "SWL view allowed a new CQ response.")) return false;
+      window_->ui->actionSWL_Mode->trigger ();
+      if (policy == AutoRespondPolicy::First)
+        {
+          window_->showMinimized ();
+          if (!require (window_->isMinimized (), "Cannot minimize the CQ test window.")) return false;
+        }
+      else
+        {
+          window_->ui->lower_panel_widget->hide ();
+          if (!require (!window_->ui->respondComboBox->isVisible (), "The response control is still visible.")) return false;
+        }
+      if (!require (window_->pendingCqAutoRespondIntent () && window_->m_bestSP.armed (),
+                    "The window layout suppressed pending CQ or canceled Best S+P.")) return false;
       window_->m_autoRespondPeriodState.observePeriod (
         window_->m_dateTimeSeqStart, true, window_->pendingCqAutoRespondIntent (), policy);
       if (!require (window_->m_bestSP.armed ()
@@ -1767,6 +1864,8 @@ bool BestSPApplicationTestController::contextAndReplyPaths ()
                     && window_->m_auto && window_->m_QSOProgress != QsoProgress::Calling,
                     "A directed reply was suppressed instead of reaching the CQ responder.")
           || !complete ("W1AW")) return false;
+      window_->ui->lower_panel_widget->show ();
+      window_->showNormal ();
     }
 
   if (!startRequest (14080000, "configuration rename preserves retained reception")) return false;

@@ -1,4 +1,7 @@
 # Hermetic Windows Qt 6 SDK configuration.
+# Qt 6.12 otherwise forces the deprecated OLD link policy for each SDK target.
+set (QT_FORCE_CMP0156_TO_VALUE NEW CACHE STRING "Use linker-aware library deduplication")
+
 # Use Windows' Schannel TLS backend and Qt's bundled third-party libraries
 # instead of auto-detecting rolling MSYS2 DLLs (zlib, pcre2, libb2, zstd,
 # brotli, png, jpeg, freetype, harfbuzz, double-conversion, icu, openssl).
@@ -24,3 +27,13 @@ set (FEATURE_openssl_linked OFF CACHE BOOL "Qt linked OpenSSL support")
 set (FEATURE_openssl_hash OFF CACHE BOOL "Qt OpenSSL hash support")
 set (FEATURE_schannel ON CACHE BOOL "Qt Schannel TLS backend")
 set (FEATURE_ssl ON CACHE BOOL "Qt SSL/TLS support")
+
+# WSJT-X stages Windows runtime dependencies with CMake BundleUtilities.
+set (FEATURE_androiddeployqt OFF CACHE BOOL "Qt Android deployment tools")
+set (FEATURE_wasmdeployqt OFF CACHE BOOL "Qt WebAssembly deployment tool")
+set (FEATURE_harmonydeployqt OFF CACHE BOOL "Qt HarmonyOS deployment tools")
+set (FEATURE_windeployqt OFF CACHE BOOL "Qt Windows deployment tool")
+
+set (FEATURE_direct2d1_1 OFF CACHE BOOL "Qt Direct2D platform plugin")
+set (FEATURE_dbus OFF CACHE BOOL "Qt D-Bus support")
+set (FEATURE_qmake OFF CACHE BOOL "Qt qmake build tool")

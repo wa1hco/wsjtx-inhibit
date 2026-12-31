@@ -23,6 +23,7 @@
 #include "livecq_parser.h"
 #include "shared_memory_key.h"
 #include "qmap_ipc.h"
+#include "qmap_transmit_policy.h"
 #include "qmap_decode_record.h"
 #include "validators/LiveCQCallsign.hpp"
 #include "../Network/LiveCQUpload.hpp"
@@ -74,9 +75,11 @@ MainWindow::MainWindow(QWidget *parent) :
         "QLabel { background-color : black; color : yellow; }");
   ui->labFreq->setStyleSheet( \
         "QLabel { background-color : black; color : yellow; }");
-  ui->labTol1->setStyleSheet( \
-        "QLabel { background-color : white; color : black; }");
-  ui->labTol1->setFrameStyle(QFrame::Panel | QFrame::Sunken);
+  ui->tolSpinBox->values({20, 50, 100, 200, 500, 1000});
+  ui->tolSpinBox->setValue(500);
+  m_wide_graph_window->setTol(ui->tolSpinBox->value());
+  connect(ui->tolSpinBox, QOverload<int>::of(&QSpinBox::valueChanged),
+          m_wide_graph_window.get(), &WideGraph::setTol);
 
   QActionGroup* paletteGroup = new QActionGroup(this);
   ui->actionCuteSDR->setActionGroup(paletteGroup);
@@ -152,6 +155,11 @@ MainWindow::MainWindow(QWidget *parent) :
 //  fftwf_import_wisdom_from_filename (QDir {m_appDir}.absoluteFilePath ("qmap_wisdom.dat").toLocal8Bit ());
   readSettings();		             //Restore user's setup params
 
+  // Mute or unmute at once, without waiting for the once-a-second check.
+  connect (ui->actionReceive_during_Tx, &QAction::toggled, this, [this] (bool on) {
+      m_bWTransmitting = qmapMutingPeriod (m_reportedTxPeriod, on) > 0;
+    });
+
   m_pbdecoding_style1="QPushButton{background-color: cyan; \
       border-style: outset; border-width: 1px; border-radius: 5px; \
       border-color: black; min-width: 5em; padding: 3px;}";
@@ -205,8 +213,6 @@ MainWindow::MainWindow(QWidget *parent) :
   m_monitoring=true;                           // Start with Monitoring ON
   soundInThread.setMonitoring(m_monitoring);
   m_diskData=false;
-  m_tol=500;
-  m_wide_graph_window->setTol(m_tol);
   m_wide_graph_window->setFcal(m_fCal);
   m_wide_graph_window->setFsample(qmap_runtime::activeRateHz());
   QString rev{"QMAP v" + QCoreApplication::applicationVersion() + " " + revision()};
@@ -319,6 +325,7 @@ void MainWindow::writeSettings()
   settings.setValue("SaveAll",ui->actionSave_all->isChecked());
   settings.setValue("SaveDecoded",ui->actionSave_decoded->isChecked());
   settings.setValue("ContinuousWaterfall",ui->continuous_waterfall->isChecked());
+  settings.setValue("ReceiveDuringTx",ui->actionReceive_during_Tx->isChecked());
   settings.setValue("FaddControls",ui->actionFadd_controls->isChecked());
   settings.setValue("NB",m_NB);
   settings.setValue("NBslider",m_NBslider);
@@ -375,6 +382,7 @@ void MainWindow::readSettings()
   ui->actionSave_all->setChecked(settings.value("SaveAll",false).toBool());
   ui->actionSave_decoded->setChecked(settings.value("SaveDecoded",false).toBool());
   ui->continuous_waterfall->setChecked(settings.value("ContinuousWaterfall",false).toBool());
+  ui->actionReceive_during_Tx->setChecked(settings.value("ReceiveDuringTx",false).toBool());
   ui->actionFadd_controls->setChecked(settings.value("FaddControls",false).toBool());
   m_saveAll=ui->actionSave_all->isChecked();
   m_saveDecoded=ui->actionSave_decoded->isChecked();
@@ -746,14 +754,6 @@ void MainWindow::createStatusBar()                           //createStatusBar
   statusBar()->addWidget(lab5);
 }
 
-void MainWindow::on_tolSpinBox_valueChanged(int i)             //tolSpinBox
-{
-  static int ntol[] = {10,20,50,100,200,500,1000};
-  m_tol=ntol[i];
-  m_wide_graph_window->setTol(m_tol);
-  ui->labTol1->setText(QString::number(ntol[i]));
-}
-
 void MainWindow::on_actionExit_triggered()                     //Exit()
 {
   close ();
@@ -935,7 +935,8 @@ void MainWindow::decoderFinished()
     publishQMapDecodeBlock(*ipc_wsjtx, decodes_);
     mem_qmap.unlock ();
   }
-  m_bWTransmitting=decodes_.nWTransmitting>0;
+  m_bWTransmitting=qmapMutingPeriod(decodes_.nWTransmitting,
+                                    ui->actionReceive_during_Tx->isChecked())>0;
   QString t1;
   t1=t1.asprintf(" %.1f s  %d/%d ", 0.15*datcom2_.nhsym, decodes_.ndecodes, decodes_.ncand);
   lab4->setText(t1);
@@ -1020,13 +1021,12 @@ void MainWindow::freezeDecode(int n)                          //freezeDecode()
     return;
   }
   if(n==2) {
-    ui->tolSpinBox->setValue(5);
-    datcom_.ntol=m_tol;
+    ui->tolSpinBox->setValue(500);
     datcom_.mousedf=0;
   } else {
-    ui->tolSpinBox->setValue(qMin(3,ui->tolSpinBox->value()));
-    datcom_.ntol=m_tol;
+    ui->tolSpinBox->setValue(qMin(100,ui->tolSpinBox->value()));
   }
+  datcom_.ntol=ui->tolSpinBox->value();
   m_nDoubleClicked++;
   if(!m_decoderBusy) {
     datcom_.nagain=1;
@@ -1089,7 +1089,7 @@ void MainWindow::decode()                                       //decode()
   datcom_.nfb=nfb;
   datcom_.nfcal=m_fCal;
   datcom_.nfshift=nfshift;
-  datcom_.ntol=m_tol;
+  datcom_.ntol=ui->tolSpinBox->value();
   m_nutc0=datcom_.nutc;
   datcom_.nfsample=qmap_runtime::activeRateHz();
   datcom_.nBaseSubmode=m_modeQ65;
@@ -1120,7 +1120,8 @@ void MainWindow::decode()                                       //decode()
   datcom_.junk1=1234;                                     //Check for these values in m65
   datcom_.junk2=5678;
   datcom_.bAlso30=m_bAlso30;
-  datcom_.ndop00=m_dop00;
+  datcom_.ndop00=qmapSelfDoppler(m_dop00,
+                                 ui->actionReceive_during_Tx->isChecked());
   datcom_.ndop58=m_dop58;
 
   copyDatcomToDatcom2();                //Snapshot the in-use part of the datcom_ common block into datcom2_
@@ -1389,8 +1390,11 @@ void MainWindow::guiUpdate()
       transmitting=ipc_wsjtx->decodes.nWTransmitting;
       mem_qmap.unlock ();
     }
-    if(transmitting>0) {
-      m_WSJTX_TRperiod=transmitting;
+    m_reportedTxPeriod=transmitting;
+    int const muting=qmapMutingPeriod(transmitting,
+                                      ui->actionReceive_during_Tx->isChecked());
+    if(muting>0) {
+      m_WSJTX_TRperiod=muting;
       m_bWTransmitting=true;
       if(m_WSJTX_TRperiod==30 and m_n60<30) m_nTx30a++;
       if(m_WSJTX_TRperiod==30 and m_n60>=30) m_nTx30b++;
@@ -1430,8 +1434,8 @@ void MainWindow::guiUpdate()
         t="Nil";
         lab1->setStyleSheet("QLabel{background-color: #ffc0cb}");
       }
-      lab1->setText("Receiving " + t);
-    } else if(m_bWTransmitting) {
+      lab1->setText((transmitting>0 ? "Duplex Tx ": "Receiving ") + t);
+    } else if(transmitting>0) {
       lab1->setStyleSheet("QLabel{background-color: #ffff00}");  //Yellow
       lab1->setText("WSJT-X Transmitting");
     } else if(!m_diskData) {
