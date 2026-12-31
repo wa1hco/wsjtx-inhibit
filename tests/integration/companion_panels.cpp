@@ -9,6 +9,7 @@
 #include <QMouseEvent>
 #include <QPushButton>
 #include <QRadioButton>
+#include <QScreen>
 #include <QScopeGuard>
 #include <QScopedValueRollback>
 #include <QScrollArea>
